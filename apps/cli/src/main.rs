@@ -123,7 +123,7 @@ enum TokenCommand {
         subject: String,
         #[arg(long, default_value = "*", value_parser = nonempty_csv)]
         caches: String,
-        #[arg(long, default_value = "push", value_parser = nonempty_csv)]
+        #[arg(long, default_value = "push", value_parser = permissions)]
         perms: String,
         #[arg(long, default_value = "90", value_parser = positive)]
         expires: usize,
@@ -149,6 +149,25 @@ fn nonempty_csv(value: &str) -> std::result::Result<String, String> {
         return Err("must be a nonempty comma-separated list".into());
     }
     Ok(value.into())
+}
+
+fn permissions(value: &str) -> std::result::Result<String, String> {
+    let values: Vec<_> = value.split(',').map(str::trim).collect();
+    if values.is_empty()
+        || values
+            .iter()
+            .any(|p| snowstead_cache_types::Permission::parse(p).is_none())
+        || values
+            .iter()
+            .enumerate()
+            .any(|(i, p)| values[..i].contains(p))
+    {
+        return Err(format!(
+            "must be a unique comma-separated list of {}",
+            snowstead_cache_types::Permission::names()
+        ));
+    }
+    Ok(values.join(","))
 }
 
 fn protocols(value: &str) -> std::result::Result<String, String> {
@@ -337,26 +356,19 @@ async fn run(mut cli: Cli) -> Result<()> {
             *paths = push_roots(std::mem::take(paths), *allow_drv)?;
         }
     }
-    match &cli.command {
-        Command::Cache {
-            command: CacheCommand::Create { protocols, .. },
-        } if protocols.is_empty() => {
-            bail!(
-                "cache create requires --protocols {} (comma-separated)",
-                Protocol::ALL.map(Protocol::as_str).join("|")
-            )
-        }
-        Command::Cache {
-            command:
-                CacheCommand::Set {
-                    protocols,
-                    visibility,
-                    ..
-                },
-        } if protocols.is_empty() && !visibility.private && !visibility.public => {
-            bail!("cache set requires --private, --public, or --protocols")
-        }
-        _ => (),
+    if let Command::Cache {
+        command:
+            CacheCommand::Set {
+                protocols,
+                visibility,
+                ..
+            },
+    } = &cli.command
+        && protocols.is_empty()
+        && !visibility.private
+        && !visibility.public
+    {
+        bail!("cache set requires --private, --public, or --protocols")
     }
     if let Command::Cache {
         command: CacheCommand::Create { protocols, .. } | CacheCommand::Set { protocols, .. },

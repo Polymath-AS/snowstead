@@ -58,7 +58,7 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 /// Resolves on Ctrl-C, and on unix also on SIGTERM, which CI uses to cancel.
-async fn cancelled() {
+pub(crate) async fn cancelled() {
     #[cfg(unix)]
     if let Ok(mut terminate) =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -240,7 +240,7 @@ pub(crate) async fn transfer(
     let mut published = HashMap::new();
     let mut outcomes = Vec::with_capacity(ordered.len());
     for info in &ordered {
-        let (sender, receiver) = watch::channel(None::<bool>);
+        let (sender, receiver) = watch::channel(DepStatus::Pending);
         published.insert(basename(info).to_owned(), receiver);
         outcomes.push(sender);
     }
@@ -267,8 +267,7 @@ pub(crate) async fn transfer(
     // Completed paths must not consume the bounded cleanup's time or slots.
     // Guards retain ownership through cancellation and unsuccessful aborts.
     let session_ids = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    let negotiate = |chunk: Vec<(nix::PathInfo, watch::Sender<Option<bool>>)>,
-                     mut largest: usize| {
+    let negotiate = |chunk: Vec<(nix::PathInfo, watch::Sender<DepStatus>)>, mut largest: usize| {
         let client = client.clone();
         let cache = cache.to_owned();
         let buffers = buffers.clone();
@@ -395,35 +394,34 @@ pub(crate) async fn transfer(
                 let progress = options.progress.add_path(&session.session_id, &path);
                 let start = Instant::now();
                 let result = async {
-                    if client.prepares_only()
-                        && (session.prepared()
-                            || session.status() == Some(SessionStatus::Completed))
+                    if client.prepares_only() && session.status() == Some(SessionStatus::Completed)
                     {
                         guard.disarm();
                         return Ok(());
                     }
-                    if client.prepares_only()
-                        && !session.inline
-                        && session.status() == Some(SessionStatus::Finalizing)
-                    {
-                        // Sealed multipart bytes survive a preparation crash.
-                        // Replay their receipt without reading local Nix data
-                        // or trying to reserve immutable parts again.
-                        let receipt = session
-                            .receipt()
-                            .cloned()
-                            .context("sealed upload has no receipt")?;
-                        if receipt.session_id != session.session_id {
-                            bail!("sealed upload receipt has a different session");
+                    match session.disposition(client.prepares_only())? {
+                        snowstead_protocol::SessionDisposition::AlreadyPrepared => {
+                            guard.disarm();
+                            return Ok(());
                         }
-                        progress.encoded(receipt.file_size);
-                        progress.phase("Recovering prepared receipt…");
-                        match large_commits.request(receipt).await? {
-                            api::RowOutcome::Published | api::RowOutcome::Prepared => (),
-                            other => bail!("sealed upload recovery failed: {other:?}"),
+                        snowstead_protocol::SessionDisposition::RecoverMultipart(receipt) => {
+                            // Sealed multipart bytes survive a preparation crash.
+                            // Replay their receipt without reading local Nix data
+                            // or trying to reserve immutable parts again.
+                            if receipt.session_id != session.session_id {
+                                bail!("sealed upload receipt has a different session");
+                            }
+                            progress.encoded(receipt.file_size);
+                            progress.phase("Recovering prepared receipt…");
+                            match large_commits.request(receipt.clone()).await? {
+                                api::RowOutcome::Published | api::RowOutcome::Prepared => (),
+                                other => bail!("sealed upload recovery failed: {other:?}"),
+                            }
+                            guard.disarm();
+                            return Ok(());
                         }
-                        guard.disarm();
-                        return Ok(());
+                        snowstead_protocol::SessionDisposition::UploadInline
+                        | snowstead_protocol::SessionDisposition::UploadMultipart { .. } => {}
                     }
                     let preparation = if client.prepares_only() {
                         Some(preparations.acquire().await?)
@@ -569,7 +567,11 @@ pub(crate) async fn transfer(
                     Ok::<_, anyhow::Error>(())
                 }
                 .await;
-                outcome.send_replace(Some(result.is_ok()));
+                outcome.send_replace(if result.is_ok() {
+                    DepStatus::Published
+                } else {
+                    DepStatus::Failed
+                });
                 let message = result.as_ref().err().map(|error| format!("{error:#}"));
                 options
                     .progress
@@ -634,18 +636,25 @@ pub(crate) async fn transfer(
     Ok(summary)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepStatus {
+    Pending,
+    Published,
+    Failed,
+}
+
 const INLINE_LIMIT: u64 = limits::INLINE_MAX_BYTES;
 
 async fn wait_dependencies(
     info: &nix::PathInfo,
-    published: &HashMap<String, watch::Receiver<Option<bool>>>,
+    published: &HashMap<String, watch::Receiver<DepStatus>>,
 ) -> anyhow::Result<()> {
     for reference in info.references.iter().filter(|r| *r != basename(info)) {
         let Some(mut done) = published.get(reference).cloned() else {
             continue;
         };
-        let ok = done.wait_for(Option::is_some).await;
-        if !matches!(ok.as_deref(), Ok(Some(true))) {
+        let status = done.wait_for(|s| *s != DepStatus::Pending).await;
+        if !matches!(status.as_deref(), Ok(DepStatus::Published)) {
             bail!("dependency {reference} was not published");
         }
     }
@@ -856,9 +865,15 @@ async fn upload_parts(
     parts.sort_by_key(|part| part.part_number);
     Ok(parts)
 }
+enum GuardState {
+    Disabled,
+    Armed(String),
+    Disarmed,
+}
+
 struct AbortGuard {
     client: Client,
-    id: Option<String>,
+    state: GuardState,
     live: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 impl AbortGuard {
@@ -868,36 +883,47 @@ impl AbortGuard {
         if client.prepares_only() {
             return Self {
                 client,
-                id: None,
+                state: GuardState::Disabled,
                 live,
             };
         }
         live.lock().unwrap().insert(id.clone());
         Self {
             client,
-            id: Some(id),
+            state: GuardState::Armed(id),
             live,
         }
     }
+    fn take_armed(&mut self) -> Option<String> {
+        match std::mem::replace(&mut self.state, GuardState::Disarmed) {
+            GuardState::Armed(id) => Some(id),
+            other => {
+                self.state = other;
+                None
+            }
+        }
+    }
     fn disarm(&mut self) {
-        if let Some(id) = self.id.take() {
+        if let Some(id) = self.take_armed() {
             self.live.lock().unwrap().remove(&id);
         }
     }
     async fn abort(&mut self) {
-        if let Some(id) = &self.id
+        // Disarm before awaiting so Drop never spawns a duplicate 5s abort task
+        // when the explicit abort attempt fails or times out.
+        if let Some(id) = self.take_armed()
             && matches!(
-                tokio::time::timeout(Duration::from_secs(5), self.client.abort(id)).await,
+                tokio::time::timeout(Duration::from_secs(5), self.client.abort(&id)).await,
                 Ok(Ok(()))
             )
         {
-            self.disarm();
+            self.live.lock().unwrap().remove(&id);
         }
     }
 }
 impl Drop for AbortGuard {
     fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
+        if let Some(id) = self.take_armed() {
             let client = self.client.clone();
             let live = self.live.clone();
             tokio::spawn(async move {

@@ -415,8 +415,8 @@ func TestRemoteWritesAndReadOnly(t *testing.T) {
 			}))
 			defer s.Close()
 			c := setup(t, s.URL)
-			for _, ro := range []bool{false, true} {
-				c.readOnly = ro
+			for _, mode := range []remoteMode{modeReadWrite, modeReadOnly} {
+				c.mode = mode
 				r, _ := exchange(t, c, []request{{ID: 1, Command: "put", ActionID: a, OutputID: o, BodySize: int64(len(body))}}, map[int64][]byte{1: body})
 				assertFile(t, r[0], body)
 				r, _ = exchange(t, c, []request{{ID: 2, Command: "get", ActionID: a}, {ID: 3, Command: "close"}}, nil)
@@ -504,7 +504,7 @@ func TestCorruptionAndNetworkFallback(t *testing.T) {
 func TestScopesAndCredentials(t *testing.T) {
 	c := setup(t, "https://cache.example")
 	a, o, body := artifact()
-	c.readOnly = true // Avoid real networking while seeding local data.
+	c.mode = modeReadOnly // Avoid real networking while seeding local data.
 	exchange(t, c, []request{{ID: 1, Command: "put", ActionID: a, OutputID: o, BodySize: int64(len(body))}}, map[int64][]byte{1: body})
 	for _, change := range []struct{ key, value string }{{"SNOWSTEAD_GO_CACHE_URL", "https://other.example"}, {"SNOWSTEAD_GO_CACHE_TOKEN", "another"}, {"SNOWSTEAD_GO_CACHE_READ_ONLY", "true"}} {
 		t.Run(change.key, func(t *testing.T) {

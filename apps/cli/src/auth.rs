@@ -158,7 +158,8 @@ fn classify(status: reqwest::StatusCode, body: Option<serde_json::Value>) -> Pol
         return Poll::Transient;
     }
     let Some(body) = body else {
-        // A bare 429 comes from a rate limiter in front of the service.
+        // A bare 429 comes from a rate limiter in front of the service;
+        // any other non-JSON response (e.g., a proxy HTML error page) is treated as transient.
         return if status == StatusCode::TOO_MANY_REQUESTS {
             Poll::SlowDown
         } else {

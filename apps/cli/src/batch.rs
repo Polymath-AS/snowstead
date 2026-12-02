@@ -3,7 +3,24 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
-type Reply<R> = oneshot::Sender<Result<R, Arc<str>>>;
+/// Preserves the original error chain across all callers in a failed batch
+/// so typed downcasts such as `api::HttpError` (exit code 4) survive batching.
+#[derive(Clone, Debug)]
+struct SharedError(Arc<anyhow::Error>);
+
+impl std::fmt::Display for SharedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for SharedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
+type Reply<R> = oneshot::Sender<Result<R, SharedError>>;
 pub struct Batcher<T, R> {
     sender: mpsc::Sender<(T, Reply<R>)>,
 }
@@ -20,7 +37,7 @@ impl<T: Send + 'static, R: Send + 'static> Batcher<T, R> {
         F: Fn(Vec<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<Vec<R>>> + Send + 'static,
     {
-        debug_assert!(concurrency > 0);
+        assert!(max_size > 0 && concurrency > 0);
         let (sender, mut receiver) = mpsc::channel::<(T, Reply<R>)>(max_size);
         let operation = Arc::new(operation);
         tokio::spawn(async move {
@@ -85,7 +102,7 @@ impl<T: Send + 'static, R: Send + 'static> Batcher<T, R> {
                             }
                         }
                         Err(e) => {
-                            let error: Arc<str> = format!("{e:#}").into();
+                            let error = SharedError(Arc::new(e));
                             for reply in replies {
                                 let _ = reply.send(Err(error.clone()));
                             }
@@ -106,7 +123,7 @@ impl<T: Send + 'static, R: Send + 'static> Batcher<T, R> {
             .map_err(|_| anyhow::anyhow!("upload batch stopped"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("upload batch stopped"))?
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(anyhow::Error::new)
     }
 }
 

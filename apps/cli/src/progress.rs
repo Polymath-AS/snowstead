@@ -13,6 +13,43 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputMode {
+    Interactive,
+    VerboseTerminal,
+    Plain,
+    Json,
+}
+
+impl OutputMode {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Interactive | Self::VerboseTerminal)
+    }
+
+    fn draws_bars(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalStatus {
+    Working,
+    Done,
+    Error,
+    Idle,
+}
+
+impl TerminalStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Idle => "idle",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Progress {
     state: Arc<State>,
@@ -23,9 +60,7 @@ struct State {
     bar: ProgressBar,
     overflow: ProgressBar,
     paths: Mutex<Vec<(String, PathProgress)>>,
-    terminal: bool,
-    draw: bool,
-    json: bool,
+    mode: OutputMode,
     skipped: AtomicU64,
     failed: AtomicU64,
     percent: AtomicU64,
@@ -115,8 +150,16 @@ impl Progress {
         let terminal = !json
             && std::io::stderr().is_terminal()
             && std::env::var("TERM").is_ok_and(|term| term != "dumb");
-        let draw = terminal && !verbose;
-        let multi = MultiProgress::with_draw_target(if draw {
+        let mode = if json {
+            OutputMode::Json
+        } else if terminal && !verbose {
+            OutputMode::Interactive
+        } else if terminal {
+            OutputMode::VerboseTerminal
+        } else {
+            OutputMode::Plain
+        };
+        let multi = MultiProgress::with_draw_target(if mode.draws_bars() {
             ProgressDrawTarget::stderr()
         } else {
             ProgressDrawTarget::hidden()
@@ -124,7 +167,7 @@ impl Progress {
         let bar = multi.add(ProgressBar::hidden());
         let overflow = multi.add(ProgressBar::hidden());
         overflow.set_style(ProgressStyle::with_template("  {msg}").unwrap());
-        if draw {
+        if mode.draws_bars() {
             bar.enable_steady_tick(Duration::from_millis(100));
         }
         Self {
@@ -133,9 +176,7 @@ impl Progress {
                 bar,
                 overflow,
                 paths: Mutex::new(Vec::new()),
-                terminal,
-                draw,
-                json,
+                mode,
                 skipped: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
                 percent: AtomicU64::new(u64::MAX),
@@ -150,20 +191,20 @@ impl Progress {
             .bar
             .set_style(ProgressStyle::with_template("{spinner} {msg}").unwrap());
         state.bar.set_message(message.to_owned());
-        if !state.draw {
+        if !state.mode.draws_bars() {
             self.println(message);
         }
-        state.report("working", None, message);
+        state.report(TerminalStatus::Working, None, message);
     }
 
     pub fn println(&self, message: &str) {
         let state = &self.state;
-        if state.draw {
-            let _ = state.multi.println(message);
-        } else if state.json {
-            eprintln!("{message}");
-        } else {
-            println!("{message}");
+        match state.mode {
+            OutputMode::Interactive => {
+                let _ = state.multi.println(message);
+            }
+            OutputMode::Json => eprintln!("{message}"),
+            OutputMode::VerboseTerminal | OutputMode::Plain => println!("{message}"),
         }
     }
 
@@ -197,7 +238,7 @@ impl Progress {
                 .to_owned(),
         );
         row.phase("Preparing…");
-        if self.state.draw {
+        if self.state.mode.draws_bars() {
             let mut paths = self.state.paths.lock().unwrap();
             if paths.len() < 4 {
                 self.state
@@ -286,7 +327,7 @@ impl Progress {
             .min(100);
         if state.percent.swap(percent, Relaxed) != percent {
             state.report(
-                "working",
+                TerminalStatus::Working,
                 Some(percent),
                 &format!("{} paths", state.bar.prefix()),
             );
@@ -294,12 +335,21 @@ impl Progress {
     }
 
     pub fn finish(&self, status: &str, message: &str) {
+        let status = match status {
+            "done" => TerminalStatus::Done,
+            "error" => TerminalStatus::Error,
+            "working" => TerminalStatus::Working,
+            _ => TerminalStatus::Idle,
+        };
         self.state.finish(status, message);
     }
 }
 
 impl State {
-    fn finish(&self, state: &str, message: &str) {
+    fn finish(&self, state: TerminalStatus, message: &str) {
+        if self.finished.swap(true, Relaxed) {
+            return;
+        }
         // Detached batch requests can outlive cancellation. Hide the target so
         // their last acknowledgement cannot redraw rows after the final status.
         self.bar.finish_and_clear();
@@ -311,11 +361,10 @@ impl State {
         let _ = self.multi.clear();
         self.multi.set_draw_target(ProgressDrawTarget::hidden());
         self.report(state, None, message);
-        self.finished.store(true, Relaxed);
     }
 
-    fn report(&self, state: &str, percent: Option<u64>, message: &str) {
-        if !self.terminal {
+    fn report(&self, state: TerminalStatus, percent: Option<u64>, message: &str) {
+        if !self.mode.is_terminal() {
             return;
         }
         let progress = percent.map_or_else(String::new, |p| format!(":progress={p}"));
@@ -323,7 +372,8 @@ impl State {
             let mut stderr = std::io::stderr().lock();
             let _ = write!(
                 stderr,
-                "\x1b]7501;state={state}:app=snowstead{progress}:msg={}\x1b\\",
+                "\x1b]7501;state={}:app=snowstead{progress}:msg={}\x1b\\",
+                state.as_str(),
                 STANDARD.encode(message)
             );
             let _ = stderr.flush();
@@ -333,8 +383,6 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if !self.finished.load(Relaxed) {
-            self.finish("error", "Push failed");
-        }
+        self.finish(TerminalStatus::Error, "Push failed");
     }
 }

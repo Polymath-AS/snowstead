@@ -28,41 +28,17 @@ fn validate(envelope: &Envelope) -> Result<()> {
 }
 
 // Every operation here has a stable identity and is safe to replay after a
-// lost response. Ordinary session creation deliberately does not use this loop.
+// lost response. Delegates to `Client::request_json` so Retry-After headers
+// and protocol version checks behave identically to every other CLI request.
 async fn request<T: DeserializeOwned>(
     client: &Client,
     method: Method,
     path: &str,
     body: Option<Value>,
 ) -> Result<T> {
-    for attempt in 1..=4 {
-        if let Ok(response) = client
-            .request("push-job", method.clone(), path, body.clone())
-            .await
-        {
-            crate::api::check_protocol(&response)?;
-            let status = response.status();
-            if !matches!(status.as_u16(), 429 | 502 | 503 | 504) {
-                if !status.is_success() {
-                    return Err(
-                        crate::api::HttpError::new("push job request", status.as_u16()).into(),
-                    );
-                }
-                match response.json().await {
-                    Ok(value) => return Ok(value),
-                    Err(error) if error.is_body() || error.is_timeout() => (),
-                    Err(_) => bail!("push job: invalid response"),
-                }
-            }
-        }
-        if attempt < 4 {
-            tokio::time::sleep(Duration::from_secs_f64(
-                0.25 * 2_f64.powi(attempt) * (0.5 + rand::random::<f64>()),
-            ))
-            .await;
-        }
-    }
-    bail!("push job request failed after 4 attempts");
+    client
+        .request_json("push job request", method, path, body)
+        .await
 }
 
 async fn action(client: &Client, path: &str, action: PushJobAction) -> Result<Envelope> {
@@ -334,6 +310,9 @@ pub async fn push(
     // Probe readiness promptly without repeatedly downloading the manifest,
     // then return to the steady-state polling budget for blocked work.
     let mut poll_delay = Duration::from_millis(25);
+    // Avoid re-downloading the entire paginated manifest on every 25ms tick
+    // when some transfers failed locally while healthy paths are still publishing.
+    let mut next_member_inspect = tokio::time::Instant::now();
     loop {
         let readiness = progress(client, &path, &envelope.job, routes::SUMMARY_QUERY).await?;
         if readiness
@@ -353,11 +332,13 @@ pub async fn push(
                 cancelled: false,
             });
         }
-        if readiness
+        let is_blocked = readiness
             .blocked
-            .context("push job response has no blocked status")?
-            || transfers.failed > 0
-        {
+            .context("push job response has no blocked status")?;
+        let should_inspect = is_blocked
+            || (transfers.failed > 0 && tokio::time::Instant::now() >= next_member_inspect);
+        if should_inspect {
+            next_member_inspect = tokio::time::Instant::now() + Duration::from_secs(2);
             let current = members(client, &path, &envelope.job, limits.members).await?;
             if current.iter().all(|m| m.available) {
                 continue;
@@ -417,7 +398,7 @@ pub async fn push(
         tokio::select! {
             _ = tokio::time::sleep(poll_delay) => (),
             _ = renew.tick() => { envelope = action(client, &path, PushJobAction::Resume).await?; }
-            _ = tokio::signal::ctrl_c() => {
+            _ = push::cancelled() => {
                 options.progress.finish("idle", "Push cancelled");
                 return Err(anyhow::Error::new(push::Cancelled).context(format!("resume push job {id}")));
             },

@@ -18,22 +18,35 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const maxArtifact = 64 << 20
-const maxConcurrent = 16
-const remoteIdleTimeout = 5 * time.Second
-
-// Allow a maximum-size artifact at 1 MiB/s plus connection/header time.
-// The progress deadline still stops a stalled remote in five seconds;
-// this absolute ceiling also bounds peers that keep trickling bytes.
-const remoteRequestTimeout = remoteIdleTimeout + maxArtifact/(1<<20)*time.Second
+const (
+	maxArtifact          = 64 << 20
+	maxConcurrent        = 16
+	remoteIdleTimeout    = 5 * time.Second
+	outputIDHeader       = "X-Snowstead-Output-ID"
+	actionsPathPrefix    = "/v1/actions/"
+	cmdGet               = "get"
+	cmdPut               = "put"
+	cmdClose             = "close"
+	drainLimitBytes      = 4096
+	remoteRequestTimeout = remoteIdleTimeout + maxArtifact/(1<<20)*time.Second
+)
 
 var errRemoteDisabled = errors.New("remote cache disabled")
+
+type remoteMode uint8
+
+const (
+	modeLocalOnly remoteMode = iota
+	modeReadOnly
+	modeReadWrite
+)
 
 type request struct {
 	ID                 int64
@@ -59,16 +72,21 @@ type stats struct {
 
 type cache struct {
 	dir, endpoint, token string
-	readOnly             bool
+	mode                 remoteMode
 	client               *http.Client
 	stats                stats
 	remoteDisabled       atomic.Bool
 }
 
+func parseReadOnly(raw string) bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	return err == nil && v
+}
+
 func newCache() (*cache, error) {
 	endpoint := os.Getenv("SNOWSTEAD_GO_CACHE_URL")
 	token := os.Getenv("SNOWSTEAD_GO_CACHE_TOKEN")
-	readOnly := os.Getenv("SNOWSTEAD_GO_CACHE_READ_ONLY") == "true"
+	readOnly := parseReadOnly(os.Getenv("SNOWSTEAD_GO_CACHE_READ_ONLY"))
 	// Include the credential and write policy even with a caller-selected directory:
 	// a locally compiled result from a writer must not seed a read-only trust scope.
 	scope, _ := json.Marshal([]any{endpoint, token, readOnly})
@@ -92,13 +110,27 @@ func newCache() (*cache, error) {
 	transport.MaxIdleConnsPerHost = maxConcurrent
 	transport.MaxConnsPerHost = maxConcurrent
 	transport.ResponseHeaderTimeout = remoteIdleTimeout
-	c := &cache{dir: dir, token: token, readOnly: readOnly, client: &http.Client{
-		Transport:     transport,
-		Timeout:       remoteRequestTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
-	if validEndpoint(endpoint) && (token != "" || readOnly) {
-		c.endpoint = strings.TrimRight(endpoint, "/")
+	mode := modeLocalOnly
+	cleanEndpoint := ""
+	if validEndpoint(endpoint) {
+		if readOnly {
+			mode = modeReadOnly
+			cleanEndpoint = strings.TrimRight(endpoint, "/")
+		} else if token != "" {
+			mode = modeReadWrite
+			cleanEndpoint = strings.TrimRight(endpoint, "/")
+		}
+	}
+	c := &cache{
+		dir:      dir,
+		endpoint: cleanEndpoint,
+		token:    token,
+		mode:     mode,
+		client: &http.Client{
+			Transport:     transport,
+			Timeout:       remoteRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 	return c, nil
 }
@@ -187,7 +219,7 @@ type requestProgress struct {
 func (p *requestProgress) touch() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.closed {
+	if !p.closed && p.ctx.Err() == nil {
 		p.timer.Reset(remoteIdleTimeout)
 	}
 }
@@ -234,10 +266,33 @@ func (b progressBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+func isBusyPut(method string, res *http.Response) bool {
+	return method == http.MethodPut && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") == "1"
+}
+
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.CopyN(io.Discard, body, drainLimitBytes)
+	_ = body.Close()
+}
+
+func (c *cache) canRemote(method string) bool {
+	if c.remoteDisabled.Load() {
+		return false
+	}
+	switch c.mode {
+	case modeReadOnly:
+		return method == http.MethodGet
+	case modeReadWrite:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *cache) remote(method, action, output string, body io.Reader, size int64) (*http.Response, error) {
 	// Anonymous reads require explicit read-only mode. Writes always need a
 	// credential, even if a public endpoint were to accept anonymous uploads.
-	if c.endpoint == "" || (c.token == "" && (!c.readOnly || method != http.MethodGet)) || c.remoteDisabled.Load() {
+	if !c.canRemote(method) {
 		return nil, errRemoteDisabled
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -246,7 +301,7 @@ func (c *cache) remote(method, action, output string, body io.Reader, size int64
 	if body != nil {
 		body = progressReader{Reader: body, progress: progress}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+"/v1/actions/"+action, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+actionsPathPrefix+action, body)
 	if err != nil {
 		progress.close()
 		return nil, err
@@ -255,7 +310,7 @@ func (c *cache) remote(method, action, output string, body io.Reader, size int64
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	if method == http.MethodPut {
-		req.Header.Set("X-Snowstead-Output-ID", output)
+		req.Header.Set(outputIDHeader, output)
 		req.ContentLength = size
 		if size == 0 {
 			req.Body = http.NoBody
@@ -271,8 +326,7 @@ func (c *cache) remote(method, action, output string, body io.Reader, size int64
 	} else {
 		progress.touch()
 		res.Body = progressBody{ReadCloser: res.Body, progress: progress}
-		busy := method == http.MethodPut && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") == "1"
-		if !busy && (res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 429 || res.StatusCode >= 500) {
+		if !isBusyPut(method, res) && (res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 429 || res.StatusCode >= 500) {
 			c.remoteDisabled.Store(true)
 		}
 	}
@@ -308,8 +362,8 @@ func (c *cache) get(req request) response {
 	}
 	res, err := c.remote(http.MethodGet, action, "", nil, 0)
 	if err == nil {
-		defer res.Body.Close()
-		output := res.Header.Get("X-Snowstead-Output-ID")
+		defer drainAndClose(res.Body)
+		output := res.Header.Get(outputIDHeader)
 		if res.StatusCode == http.StatusOK && validID(output) && res.ContentLength >= 0 && res.ContentLength <= maxArtifact {
 			if path, err := c.store(action, output, res.Body, res.ContentLength); err == nil {
 				c.stats.remoteHits.Add(1)
@@ -333,7 +387,7 @@ func (c *cache) get(req request) response {
 func (c *cache) put(req request, path string) response {
 	r := response{ID: req.ID, DiskPath: path}
 	action, output := hex.EncodeToString(req.ActionID), hex.EncodeToString(req.OutputID)
-	if c.readOnly || c.endpoint == "" || c.remoteDisabled.Load() || req.BodySize > maxArtifact {
+	if !c.canRemote(http.MethodPut) || req.BodySize > maxArtifact {
 		return r
 	}
 	f, err := os.Open(path)
@@ -347,11 +401,13 @@ func (c *cache) put(req request, path string) response {
 		// arrives while the previous HTTP transport is closing its request body.
 		res, err := c.remote(http.MethodPut, action, output, io.NewSectionReader(f, 0, req.BodySize), req.BodySize)
 		if err != nil {
-			c.stats.uploadErrors.Add(1)
+			if !errors.Is(err, errRemoteDisabled) {
+				c.stats.uploadErrors.Add(1)
+			}
 			return r
 		}
-		res.Body.Close()
-		if res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") == "1" {
+		drainAndClose(res.Body)
+		if isBusyPut(http.MethodPut, res) {
 			if attempt < 3 {
 				time.Sleep(time.Duration(50+rand.IntN(100)) * time.Millisecond * time.Duration(1<<attempt))
 				continue
@@ -410,14 +466,13 @@ func (c *cache) serve(in io.Reader, out, stderr io.Writer) (result error) {
 		fmt.Fprintf(stderr, "snowstead-go-cache: local_hits=%d remote_hits=%d misses=%d uploads=%d upload_errors=%d conflicts=%d downloaded_bytes=%d uploaded_bytes=%d read_errors=%d read_timeouts=%d remote_disabled=%t\n", s.localHits.Load(), s.remoteHits.Load(), s.misses.Load(), s.uploads.Load(), s.uploadErrors.Load(), s.conflicts.Load(), s.downloadedBytes.Load(), s.uploadedBytes.Load(), s.readErrors.Load(), s.readTimeouts.Load(), c.remoteDisabled.Load())
 	}()
 	reader, enc := bufio.NewReaderSize(in, 64<<10), json.NewEncoder(out)
-	if err := enc.Encode(response{KnownCommands: []string{"get", "put", "close"}}); err != nil {
+	if err := enc.Encode(response{KnownCommands: []string{cmdGet, cmdPut, cmdClose}}); err != nil {
 		return err
 	}
 	var workers sync.WaitGroup
-	var mu sync.Mutex
-	ready := sync.NewCond(&mu)
-	var active int
+	var writeMu sync.Mutex
 	var writeErr error
+	sem := make(chan struct{}, maxConcurrent)
 	defer func() { // drain even on EOF or malformed input, before the summary
 		workers.Wait()
 		if result == nil {
@@ -440,26 +495,27 @@ func (c *cache) serve(in io.Reader, out, stderr io.Writer) (result error) {
 		if err := json.Unmarshal(line, &req); err != nil {
 			return err
 		}
-		if req.Command == "close" {
+		if req.Command == cmdClose {
 			workers.Wait()
-			if writeErr != nil {
-				return writeErr
+			writeMu.Lock()
+			err := writeErr
+			writeMu.Unlock()
+			if err != nil {
+				return err
 			}
 			return enc.Encode(response{ID: req.ID})
 		}
-		mu.Lock()
-		for active == maxConcurrent {
-			ready.Wait()
+		sem <- struct{}{}
+		writeMu.Lock()
+		err = writeErr
+		writeMu.Unlock()
+		if err != nil {
+			<-sem
+			return err
 		}
-		if writeErr != nil {
-			mu.Unlock()
-			return writeErr
-		}
-		active++
-		mu.Unlock()
 		var path string
 		var putErr error
-		if req.Command == "put" {
+		if req.Command == cmdPut {
 			var body io.Reader = bytes.NewReader(nil)
 			var raw *bodyReader
 			if req.BodySize > 0 {
@@ -470,6 +526,7 @@ func (c *cache) serve(in io.Reader, out, stderr io.Writer) (result error) {
 					quote, err = reader.ReadByte()
 				}
 				if err != nil || quote != '"' {
+					<-sem
 					return errors.New("expected Go base64 body")
 				}
 				raw = &bodyReader{in: reader}
@@ -478,18 +535,22 @@ func (c *cache) serve(in io.Reader, out, stderr io.Writer) (result error) {
 			path, putErr = c.store(hex.EncodeToString(req.ActionID), hex.EncodeToString(req.OutputID), body, req.BodySize)
 			if raw != nil {
 				if _, err := io.Copy(io.Discard, raw); err != nil {
+					<-sem
 					return err
 				}
 			}
 		}
 		workers.Add(1)
 		go func() {
-			defer workers.Done()
+			defer func() {
+				<-sem
+				workers.Done()
+			}()
 			var r response
 			switch req.Command {
-			case "get":
+			case cmdGet:
 				r = c.get(req)
-			case "put":
+			case cmdPut:
 				if putErr != nil {
 					r = response{ID: req.ID, Err: putErr.Error()}
 				} else {
@@ -498,13 +559,11 @@ func (c *cache) serve(in io.Reader, out, stderr io.Writer) (result error) {
 			default:
 				r = response{ID: req.ID, Err: "unknown command"}
 			}
-			mu.Lock()
-			defer mu.Unlock()
+			writeMu.Lock()
 			if writeErr == nil {
 				writeErr = enc.Encode(r)
 			}
-			active--
-			ready.Broadcast()
+			writeMu.Unlock()
 		}()
 	}
 }

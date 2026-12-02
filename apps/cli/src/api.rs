@@ -7,10 +7,17 @@ use serde_json::Value;
 use snowstead_protocol::{
     self as protocol, CreateSessions, CreatedSessions, Empty, FinalizeBatch, InlineEntry,
     InlineManifest, MissingPaths, MissingPathsRequest, PartGrant, PartRequest, PathInput, Receipt,
-    ReceiptPart, ReservationResults, ReservePartsBatch, SessionParts, UploadResults, UploadSession,
-    UploadStage, UploadStatusRequest, limits, routes,
+    ReceiptPart, ReservationOutcome, ReservationResults, ReservePartsBatch, SessionParts,
+    UploadOutcome, UploadResults, UploadSession, UploadStage, UploadStatusRequest, limits, routes,
 };
 use std::time::{Duration, Instant};
+
+/// Whether this client publishes directly or prepares verified bytes for a push job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TransferMode {
+    DirectPublish,
+    PushJobPrepare { job_id: String },
+}
 
 #[derive(Clone)]
 pub struct Client {
@@ -18,7 +25,7 @@ pub struct Client {
     authorization: header::HeaderValue,
     http: reqwest::Client,
     upstream: reqwest::Client,
-    push_job: Option<String>,
+    mode: TransferMode,
     progress: Option<crate::progress::Progress>,
 }
 
@@ -299,15 +306,42 @@ impl Upload for InlineUpload {
     }
 }
 
+/// Whether a publication batch is submitting receipts or inline payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationKind {
+    Finalize,
+    Inline,
+}
+
+impl PublicationKind {
+    const fn operation(self) -> &'static str {
+        match self {
+            Self::Finalize => "finalize",
+            Self::Inline => "inline upload",
+        }
+    }
+
+    const fn supports_async_polling(self) -> bool {
+        matches!(self, Self::Finalize)
+    }
+}
+
+/// Explicit phase of a publication batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationPhase {
+    Submitting,
+    Polling,
+}
+
 /// One publication batch across its attempts. A row keeps the outcome it
 /// resolved to, whatever later attempts do to the rows still pending.
 struct Publication<'a, U> {
-    operation: &'static str,
+    kind: PublicationKind,
     /// A push job's client stores verified bytes and leaves publication to the job.
     prepares: bool,
     pending: Vec<(usize, &'a U)>,
     accepted: Vec<(usize, &'a U)>,
-    polling: bool,
+    phase: PublicationPhase,
     poll_delay: Duration,
     outcomes: Vec<Option<RowOutcome>>,
     budget: Budget,
@@ -315,17 +349,17 @@ struct Publication<'a, U> {
 }
 impl<'a, U: Upload> Publication<'a, U> {
     fn new(
-        operation: &'static str,
+        kind: PublicationKind,
         prepares: bool,
         uploads: &'a [U],
         progress: Option<crate::progress::Progress>,
     ) -> Self {
         Self {
-            operation,
+            kind,
             prepares,
             pending: uploads.iter().enumerate().collect(),
             accepted: Vec::new(),
-            polling: false,
+            phase: PublicationPhase::Submitting,
             poll_delay: Duration::from_millis(250),
             outcomes: vec![None; uploads.len()],
             budget: Budget::new(),
@@ -338,6 +372,7 @@ impl<'a, U: Upload> Publication<'a, U> {
     /// Folds in one attempt. `Some` ends the batch; `None` asks for another
     /// attempt with the rows still pending.
     async fn settle(&mut self, attempt: Attempt<UploadResults>) -> Option<Result<Vec<RowOutcome>>> {
+        let operation = self.kind.operation();
         let after = match attempt {
             Attempt::Fatal(error) => return Some(self.finish(Err(error))),
             Attempt::Retry { after } => after,
@@ -350,8 +385,7 @@ impl<'a, U: Upload> Publication<'a, U> {
                         .any(|(row, (_, upload))| row.session_id != upload.session_id())
                 {
                     return Some(self.finish(Err(anyhow!(
-                        "{}: response count or order differs from request",
-                        self.operation
+                        "{operation}: response count or order differs from request"
                     ))));
                 }
                 let mut retry = Vec::new();
@@ -359,51 +393,53 @@ impl<'a, U: Upload> Publication<'a, U> {
                     .into_iter()
                     .zip(data.results)
                 {
-                    if self.operation == "finalize"
-                        && row.status == Some(202)
-                        && !row.published
-                        && !row.prepared
-                        && row.error.is_none()
-                        && let Some(stage) = row.stage
-                    {
-                        if let Some(path) = self
-                            .progress
-                            .as_ref()
-                            .and_then(|p| p.path(upload.session_id()))
-                        {
-                            path.phase(match stage {
-                                UploadStage::Queued => "Queued for verification",
-                                UploadStage::Verifying => "Verifying",
-                                UploadStage::Publishing => "Publishing",
-                            });
+                    let outcome = match row.classify() {
+                        Ok(UploadOutcome::Pending(stage)) if self.kind.supports_async_polling() => {
+                            if let Some(path) = self
+                                .progress
+                                .as_ref()
+                                .and_then(|p| p.path(upload.session_id()))
+                            {
+                                path.phase(match stage {
+                                    UploadStage::Queued => "Queued for verification",
+                                    UploadStage::Verifying => "Verifying",
+                                    UploadStage::Publishing => "Publishing",
+                                });
+                            }
+                            self.accepted.push((index, upload));
+                            continue;
                         }
-                        self.accepted.push((index, upload));
-                        continue;
-                    }
-                    let prepared = self.prepares
-                        && row.prepared
-                        && row.status == Some(202)
-                        && row.error.is_none();
-                    if (row.published || prepared)
-                        && let Some(path) = self
-                            .progress
-                            .as_ref()
-                            .and_then(|p| p.path(upload.session_id()))
-                    {
-                        path.published(upload.inline_size(), prepared);
-                    }
-                    self.outcomes[index] = Some(match (row.published, row.status) {
-                        (true, _) => RowOutcome::Published,
-                        _ if prepared => RowOutcome::Prepared,
-                        (false, Some(status)) if transient(status) => {
+                        Ok(UploadOutcome::Published { .. }) => {
+                            if let Some(path) = self
+                                .progress
+                                .as_ref()
+                                .and_then(|p| p.path(upload.session_id()))
+                            {
+                                path.published(upload.inline_size(), false);
+                            }
+                            RowOutcome::Published
+                        }
+                        Ok(UploadOutcome::Prepared { .. }) if self.prepares => {
+                            if let Some(path) = self
+                                .progress
+                                .as_ref()
+                                .and_then(|p| p.path(upload.session_id()))
+                            {
+                                path.published(upload.inline_size(), true);
+                            }
+                            RowOutcome::Prepared
+                        }
+                        Ok(UploadOutcome::Failed { status, .. }) if transient(status) => {
                             retry.push((index, upload));
                             continue;
                         }
-                        (false, Some(status)) => RowOutcome::Rejected { status },
-                        (false, None) => {
-                            RowOutcome::Failed(format!("{}: invalid result", self.operation))
+                        Ok(UploadOutcome::Failed { status, .. }) => RowOutcome::Rejected { status },
+                        Ok(UploadOutcome::Prepared { .. } | UploadOutcome::Pending(_)) => {
+                            RowOutcome::Rejected { status: 202 }
                         }
-                    });
+                        Err(_) => RowOutcome::Failed(format!("{operation}: invalid result")),
+                    };
+                    self.outcomes[index] = Some(outcome);
                     // A resolved row must not remain live while its batch mates
                     // retry. The transfer collector still owns the final summary.
                     if let Some(progress) = &self.progress {
@@ -453,8 +489,12 @@ impl<'a, U: Upload> Publication<'a, U> {
             None
         } else if !self.accepted.is_empty() {
             // Rejected admissions must not exhaust healthy, already accepted work.
-            for (index, _) in self.pending.drain(..) {
+            let message = exhausted(operation).to_string();
+            for (index, upload) in self.pending.drain(..) {
                 self.outcomes[index] = Some(RowOutcome::TransientExhausted);
+                if let Some(progress) = &self.progress {
+                    progress.finish_path(upload.session_id(), Some(&message));
+                }
             }
             self.poll_accepted().await;
             None
@@ -468,7 +508,7 @@ impl<'a, U: Upload> Publication<'a, U> {
             return false;
         }
         self.pending = std::mem::take(&mut self.accepted);
-        self.polling = true;
+        self.phase = PublicationPhase::Polling;
         // Successful status reads do not spend the transport-failure budget.
         self.budget = Budget::new();
         tokio::time::sleep(self.poll_delay).await;
@@ -478,11 +518,12 @@ impl<'a, U: Upload> Publication<'a, U> {
     /// The batch itself fails only when no row resolved. Otherwise the rows
     /// still pending take the reason the batch stopped.
     fn finish(&mut self, stopped: Result<()>) -> Result<Vec<RowOutcome>> {
+        let operation = self.kind.operation();
         self.pending.append(&mut self.accepted);
         if self.outcomes.iter().all(Option::is_none) {
             match stopped {
                 Err(error) => return Err(error),
-                Ok(()) if !self.pending.is_empty() => return Err(exhausted(self.operation)),
+                Ok(()) if !self.pending.is_empty() => return Err(exhausted(operation)),
                 Ok(()) => (),
             }
         }
@@ -495,7 +536,7 @@ impl<'a, U: Upload> Publication<'a, U> {
         }
         std::mem::take(&mut self.outcomes)
             .into_iter()
-            .map(|row| row.ok_or_else(|| anyhow!("{}: missing result", self.operation)))
+            .map(|row| row.ok_or_else(|| anyhow!("{operation}: missing result")))
             .collect()
     }
 }
@@ -517,7 +558,7 @@ impl Client {
         Ok(Self {
             server: server.server.trim_end_matches('/').to_owned(),
             authorization,
-            push_job: None,
+            mode: TransferMode::DirectPublish,
             progress: None,
             http: reqwest::Client::builder()
                 .redirect(Policy::none())
@@ -597,6 +638,28 @@ impl Client {
         );
         Ok(response)
     }
+    /// Shared idempotent JSON request with protocol check, `Retry-After`
+    /// support, and exponential backoff (used by push jobs and other callers).
+    pub(crate) async fn request_json<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let mut budget = Budget::new();
+        loop {
+            let result = self
+                .request(operation, method.clone(), path, body.clone())
+                .await;
+            let attempt = classify(operation, Replay::Idempotent, true, result)
+                .json(operation, Replay::Idempotent)
+                .await;
+            if let Some(data) = budget.settle(operation, attempt).await? {
+                return Ok(data);
+            }
+        }
+    }
     /// One attempt only: the caller owns the retry budget and says whether
     /// this request may be replayed.
     async fn post<T: DeserializeOwned>(
@@ -645,18 +708,21 @@ impl Client {
         paths: &[PathInput],
     ) -> Result<Vec<UploadSession>> {
         let path = routes::upload_streams(&segment(cache)?);
+        let job_id = match &self.mode {
+            TransferMode::DirectPublish => None,
+            TransferMode::PushJobPrepare { job_id } => Some(job_id.clone()),
+        };
         let request = CreateSessions {
             paths: paths.to_vec(),
-            job_id: self.push_job.clone(),
+            job_id,
         };
         // The server returns busy before committing session creation.
         // Never replay transport failures or gateway errors: their commit
         // outcome is unknown and creation is not idempotent. A push job's
         // sessions are keyed by the job, so replaying them is safe.
-        let replay = if self.push_job.is_some() {
-            Replay::Idempotent
-        } else {
-            Replay::RefusedOnly
+        let replay = match &self.mode {
+            TransferMode::PushJobPrepare { .. } => Replay::Idempotent,
+            TransferMode::DirectPublish => Replay::RefusedOnly,
         };
         let mut budget = Budget::new();
         loop {
@@ -680,34 +746,37 @@ impl Client {
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub async fn finalize(&self, uploads: &[Receipt]) -> Result<Vec<RowOutcome>> {
         let mut batch = Publication::new(
-            "finalize",
+            PublicationKind::Finalize,
             self.prepares_only(),
             uploads,
             self.progress.clone(),
         );
         let path = self.prepare_only(routes::FINALIZE);
         loop {
-            let attempt = if batch.polling {
-                let request = UploadStatusRequest {
-                    sessions: batch
-                        .pending()
-                        .iter()
-                        .map(|upload| upload.session_id.clone())
-                        .collect(),
-                };
-                self.post(
-                    "finalize status",
-                    Replay::Idempotent,
-                    routes::UPLOAD_STATUS,
-                    &request,
-                )
-                .await
-            } else {
-                let request = FinalizeBatch {
-                    uploads: batch.pending().into_iter().cloned().collect(),
-                };
-                self.post("finalize", Replay::Idempotent, &path, &request)
+            let attempt = match batch.phase {
+                PublicationPhase::Polling => {
+                    let request = UploadStatusRequest {
+                        sessions: batch
+                            .pending()
+                            .iter()
+                            .map(|upload| upload.session_id.clone())
+                            .collect(),
+                    };
+                    self.post(
+                        "finalize status",
+                        Replay::Idempotent,
+                        routes::UPLOAD_STATUS,
+                        &request,
+                    )
                     .await
+                }
+                PublicationPhase::Submitting => {
+                    let request = FinalizeBatch {
+                        uploads: batch.pending().into_iter().cloned().collect(),
+                    };
+                    self.post("finalize", Replay::Idempotent, &path, &request)
+                        .await
+                }
             };
             if let Some(outcomes) = batch.settle(attempt).await {
                 return outcomes;
@@ -739,7 +808,7 @@ impl Client {
             }
         }
         let mut batch = Publication::new(
-            "inline upload",
+            PublicationKind::Inline,
             self.prepares_only(),
             uploads,
             self.progress.clone(),
@@ -852,32 +921,32 @@ impl Client {
                     }
                     let mut retry = Vec::new();
                     for (group, row) in pending.into_iter().zip(data.results) {
-                        if let Some(parts) = row.parts {
-                            if row.status.is_some()
-                                || parts.len() != group.1.len()
-                                || parts.iter().zip(&group.1).any(|(part, (_, request))| {
-                                    part.part_number != request.part_number
-                                })
-                            {
-                                bail!("reserve parts: invalid part instructions");
-                            }
-                            for (part, (index, _)) in parts.into_iter().zip(&group.1) {
-                                results[*index] = Some(Ok(part));
-                            }
-                        } else {
-                            let status = row
-                                .status
-                                .ok_or_else(|| anyhow!("reserve parts: invalid result"))?;
-                            if transient(status) {
-                                retry.push(group);
-                            } else {
-                                for (index, _) in &group.1 {
-                                    results[*index] =
-                                        Some(Err(
-                                            HttpError::new("reserve parts", status).to_string()
-                                        ));
+                        match row.into_outcome() {
+                            Ok(ReservationOutcome::Granted(parts)) => {
+                                if parts.len() != group.1.len()
+                                    || parts.iter().zip(&group.1).any(|(part, (_, request))| {
+                                        part.part_number != request.part_number
+                                    })
+                                {
+                                    bail!("reserve parts: invalid part instructions");
+                                }
+                                for (part, (index, _)) in parts.into_iter().zip(&group.1) {
+                                    results[*index] = Some(Ok(part));
                                 }
                             }
+                            Ok(ReservationOutcome::Rejected { status, .. }) => {
+                                if transient(status) {
+                                    retry.push(group);
+                                } else {
+                                    for (index, _) in &group.1 {
+                                        results[*index] =
+                                            Some(Err(
+                                                HttpError::new("reserve parts", status).to_string()
+                                            ));
+                                    }
+                                }
+                            }
+                            Err(_) => bail!("reserve parts: invalid result"),
                         }
                     }
                     pending = retry;
@@ -1024,12 +1093,14 @@ impl Client {
     }
     pub fn for_job(&self, id: &str) -> Result<Self> {
         let mut client = self.clone();
-        client.push_job = Some(segment(id)?);
+        client.mode = TransferMode::PushJobPrepare {
+            job_id: segment(id)?,
+        };
         Ok(client)
     }
 
     pub fn prepares_only(&self) -> bool {
-        self.push_job.is_some()
+        matches!(self.mode, TransferMode::PushJobPrepare { .. })
     }
 }
 pub(crate) fn segment(value: &str) -> Result<String> {
@@ -1736,7 +1807,9 @@ pub(crate) mod tests {
             ));
             let (mut client, server) = scripted(responses).await;
             if prepares {
-                client.push_job = Some("job".into());
+                client.mode = TransferMode::PushJobPrepare {
+                    job_id: "job".into(),
+                };
             }
             let uploads = [upload("fast"), upload("slow"), upload("bad")];
             let outcomes = client.finalize(&uploads).await.unwrap();
