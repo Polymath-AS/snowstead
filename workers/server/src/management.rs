@@ -1,11 +1,5 @@
 //! The existing hosted management API, backed by the same PostgreSQL policy
 //! rows as protocol admission. No management operation trusts proxy headers.
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
-
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
@@ -24,50 +18,13 @@ use sqlx::PgPool;
 use crate::{
     AppState, auth,
     authz::{self, Action, Principal, Resource},
-    cache::{NAME_MAX, SLUG_MAX, valid_name},
+    cache::{
+        NAME_MAX, SLUG_MAX, cache_path as path, safe_js_int as integer, valid_name, valid_org,
+    },
     error::{ApiError, json_response},
+    protocol_policy::CallerLimit,
     signing_management,
 };
-
-#[derive(Default)]
-pub(crate) struct ApiLimits(Mutex<HashMap<String, (Instant, u32)>>);
-
-#[cfg_attr(feature = "profiling", hotpath::measure_all)]
-impl ApiLimits {
-    fn check(&self, actor: String) -> Result<(), ApiError> {
-        let now = Instant::now();
-        let mut calls = crate::profile_block!("management.limiter_mutex_wait", self.0.lock())
-            .expect("API limiter poisoned");
-        if calls.len() >= 16384 {
-            calls.retain(|_, (until, _)| *until > now);
-            if !calls.contains_key(&actor) && calls.len() >= 16384 {
-                return Err(limited());
-            }
-        }
-        let entry = calls
-            .entry(actor)
-            .or_insert((now + Duration::from_secs(60), 0));
-        if entry.0 <= now {
-            *entry = (now + Duration::from_secs(60), 0);
-        }
-        if entry.1 >= 600 {
-            return Err(limited());
-        }
-        entry.1 += 1;
-        Ok(())
-    }
-}
-
-fn limited() -> ApiError {
-    ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "Too many requests: slow down, and retry in 60 seconds",
-    )
-    .header(
-        axum::http::header::RETRY_AFTER,
-        axum::http::HeaderValue::from_static("60"),
-    )
-}
 
 fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
@@ -89,21 +46,6 @@ fn internal() -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-fn integer(value: &Value) -> Option<i64> {
-    value
-        .as_f64()
-        .filter(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
-        .map(|n| n as i64)
-}
-
-fn valid_org(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-}
-
 fn cache_name(name: &str) -> Result<(), ApiError> {
     if !valid_name(name, NAME_MAX) {
         return Err(bad(
@@ -111,14 +53,6 @@ fn cache_name(name: &str) -> Result<(), ApiError> {
         ));
     }
     Ok(())
-}
-
-fn path(slug: &str, name: &str) -> String {
-    if slug == "default" {
-        name.into()
-    } else {
-        format!("{slug}/{name}")
-    }
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -367,7 +301,9 @@ async fn authorize_and_audit(
         _ => true,
     };
     if limited {
-        state.management_limits.check(principal.actor())?;
+        state
+            .protocol_limits
+            .check(CallerLimit::Management, &principal.actor())?;
     }
     let root_put = request.method() == Method::PUT && matches!(endpoint, "" | "/" | "/orgs/{org}");
     let row = match &scope {
@@ -639,12 +575,12 @@ async fn global_overview(State(state): State<AppState>) -> Result<Response, ApiE
                 FROM caches
             ),
             'paths', (
-                SELECT COALESCE(SUM(path_count), 0)
-                FROM caches
+                SELECT COALESCE((SELECT SUM(path_count) FROM caches), 0)
+                    + COALESCE((SELECT SUM(path_delta) FROM nix_cache_usage_deltas), 0)
             ),
             'storedBytes', (
-                SELECT COALESCE(SUM(size), 0)
-                FROM caches
+                SELECT COALESCE((SELECT SUM(size) FROM caches), 0)
+                    + COALESCE((SELECT SUM(size_delta) FROM nix_cache_usage_deltas), 0)
             ),
             'physicalStoredBytes', (
                 SELECT COALESCE(SUM(file_size), 0)
@@ -779,6 +715,13 @@ async fn org_response(
             WHERE org_id = $1
             UNION ALL
             SELECT
+                SUM(d.size_delta),
+                0
+            FROM nix_cache_usage_deltas d
+            JOIN caches c ON c.id = d.cache_id
+            WHERE c.org_id = $1
+            UNION ALL
+            SELECT
                 0,
                 SUM(u.file_size)
             FROM upload_sessions u
@@ -880,6 +823,13 @@ async fn cache_summaries(
                         AND ($2::text IS NULL OR c.name = $2)
                 ))
             GROUP BY b.cache_id
+        ), deltas AS (
+            SELECT
+                cache_id,
+                SUM(path_delta)::bigint AS path_delta,
+                SUM(size_delta)::bigint AS size_delta
+            FROM nix_cache_usage_deltas
+            GROUP BY cache_id
         ), summaries AS (
             SELECT
                 c.id,
@@ -897,17 +847,18 @@ async fn cache_summaries(
                     ),
                     'retentionDays', c.retention_days,
                     'createdAt', TO_CHAR(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                    'paths', c.path_count,
-                    'size', c.size,
+                    'paths', c.path_count + COALESCE(d.path_delta, 0),
+                    'size', c.size + COALESCE(d.size_delta, 0),
                     'addedLastWeek', COUNT(p.id) FILTER (WHERE p.created_at >= NOW() - INTERVAL '7 days'),
                     'lastAddedAt', TO_CHAR(MAX(p.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
                 ) AS summary
             FROM caches c
             JOIN orgs o ON o.id = c.org_id
+            LEFT JOIN deltas d ON d.cache_id = c.id
             LEFT JOIN published_paths p ON p.cache_id = c.id
             WHERE ($1::text IS NULL OR c.org_id = $1)
                 AND ($2::text IS NULL OR c.name = $2)
-            GROUP BY c.id, o.slug
+            GROUP BY c.id, o.slug, d.path_delta, d.size_delta
         )
         SELECT (s.summary || JSONB_BUILD_OBJECT(
             'servedThisMonth', COALESCE(m.origin, 0),

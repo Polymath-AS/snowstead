@@ -37,7 +37,6 @@ pub struct AppState {
     finalization_started: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) storage: storage::Storage,
     pub(crate) upstream_slots: Arc<Semaphore>,
-    pub(crate) management_limits: Arc<management::ApiLimits>,
     pub(crate) protocol_limits: Arc<protocol_policy::ProtocolLimits>,
     pub(crate) verification_slots: Arc<Semaphore>,
     pub(crate) preparation_slots: Arc<Semaphore>,
@@ -51,6 +50,10 @@ pub struct AppState {
     /// Bazel generations whose objects or targets may have changed since
     /// they were swept.
     pub(crate) bazel: Arc<crate::bazel::Sweeps>,
+    /// Single-flight coalescing flusher for private transfer bandwidth rows.
+    pub(crate) bandwidth: Arc<crate::cache::BandwidthMeter>,
+    /// Single-flight background compactor for `nix_cache_usage_deltas`.
+    pub(crate) totals: Arc<crate::cache::TotalsCompactor>,
     /// How long an idle worker sleeps before it looks without being woken.
     pub(crate) idle_period: Duration,
     pub(crate) cdn: Option<Arc<dyn cdn::PurgeTransport>>,
@@ -88,6 +91,8 @@ impl AppState {
             finalizations: Arc::default(),
             publications: Arc::default(),
             bazel: Arc::default(),
+            bandwidth: Arc::default(),
+            totals: Arc::default(),
             idle_period: crate::wake::FALLBACK,
             pool,
             storage,
@@ -103,7 +108,6 @@ impl AppState {
             finalization_stop: CancellationToken::new(),
             finalization_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upstream_slots: Arc::new(Semaphore::new(4)),
-            management_limits: Arc::default(),
             protocol_limits: Arc::default(),
             proxy_ips: proxy_ips.into(),
         })

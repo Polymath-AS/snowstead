@@ -63,7 +63,7 @@ impl Resource {
 /// probe, or `a/b/c/<sha256>` whose directories repeat the digest's prefix.
 fn parse(path: DavPath, pathname: &str) -> Result<(CachePath, Resource), ApiError> {
     let Path(path) = path.map_err(|_| cache::not_found())?;
-    if !artifacts::literal(pathname, &path.slug, &path.cache) {
+    if !cache::literal(pathname, &path.slug, &path.cache) {
         return Err(cache::not_found());
     }
     // OpenDAL can append a slash to an endpoint that already ends in one.

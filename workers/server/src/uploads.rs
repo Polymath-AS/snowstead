@@ -50,7 +50,6 @@ const MAX_INLINE_MANIFEST: usize = limits::INLINE_MANIFEST_MAX_BYTES;
 const MAX_INLINE_FRAME: usize =
     4 + MAX_INLINE_MANIFEST + limits::INLINE_BATCH_MAX * limits::INLINE_MAX_BYTES as usize;
 const MAX_OBJECT: i64 = 5 * 1024 * 1024 * 1024 * 1024;
-const NIX32: &str = "0123456789abcdfghijklmnpqrsvwxyz";
 const PRIVATE_CACHES_REFUSED: &str = "this org does not allow private caches: its private caches keep serving their paths, but take no pushes, and no new ones can be made";
 
 pub(crate) fn router(state: AppState) -> Router<AppState> {
@@ -111,12 +110,10 @@ fn io_error(failure: std::io::Error) -> ApiError {
     }
 }
 fn hash_valid(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::cache::sha256_hex(s)
 }
 fn store_hash(s: &str) -> bool {
-    s.len() == 32 && s.chars().all(|c| NIX32.contains(c))
+    crate::cache::nix32_hash(s)
 }
 pub(crate) fn basename(s: &str) -> bool {
     let Some((hash, name)) = s.split_once('-') else {
@@ -199,6 +196,40 @@ struct Session {
     #[serde(skip)]
     push_job_id: Option<String>,
 }
+/// Explicit transport state of an upload session, encapsulating the
+/// `r2_upload_id == id` sentinel for multipart sessions awaiting S3 init.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadTransport<'a> {
+    Inline,
+    MultipartPendingInit,
+    MultipartActive { upload_id: &'a str },
+}
+
+impl Session {
+    fn transport(&self) -> UploadTransport<'_> {
+        match self.r2_upload_id.as_deref() {
+            None => UploadTransport::Inline,
+            Some(id) if id == self.id => UploadTransport::MultipartPendingInit,
+            Some(upload_id) => UploadTransport::MultipartActive { upload_id },
+        }
+    }
+
+    fn is_inline(&self) -> bool {
+        matches!(self.transport(), UploadTransport::Inline)
+    }
+
+    fn is_valid_inline(&self) -> bool {
+        self.is_inline() && self.part_size == Some(INLINE as i32) && self.nar_size <= INLINE
+    }
+
+    fn provider_upload_id(&self) -> Option<&str> {
+        match self.transport() {
+            UploadTransport::MultipartActive { upload_id } => Some(upload_id),
+            UploadTransport::Inline | UploadTransport::MultipartPendingInit => None,
+        }
+    }
+}
+
 struct ReservationSession {
     id: String,
     cache_id: i32,
@@ -1068,7 +1099,7 @@ async fn initialize_multipart(
     identity: &Identity,
     s: Session,
 ) -> Result<Session, ApiError> {
-    if s.r2_upload_id.as_deref() != Some(s.id.as_str()) {
+    if s.transport() != UploadTransport::MultipartPendingInit {
         return Ok(s);
     }
     let owned = state.clone();
@@ -1082,7 +1113,7 @@ async fn initialize_multipart(
             if current.status != UploadStatus::Streaming {
                 return Err(error(409, "Conflict"));
             }
-            if current.r2_upload_id.as_deref() == Some(s.id.as_str()) {
+            if current.transport() == UploadTransport::MultipartPendingInit {
                 // Adopt only into the session this transaction read: still
                 // streaming and still without a provider upload. The row lock
                 // already holds that; the predicate keeps it true by itself.
@@ -1325,7 +1356,7 @@ async fn seal(
             return Err(error(503, "Finalization admission closed; retry"));
         }
     }
-    if (s.r2_upload_id.is_none()) != inline {
+    if s.is_inline() != inline {
         return Err(error(409, "Conflict"));
     }
     if !matches!(
@@ -1393,7 +1424,7 @@ async fn seal(
         return Err(error(409, "Sealed stream cannot change"));
     }
     if !inline && s.status == UploadStatus::Streaming {
-        if s.r2_upload_id.as_deref() == Some(s.id.as_str()) {
+        if s.transport() == UploadTransport::MultipartPendingInit {
             return Err(error(400, "Upload incomplete"));
         }
         let numbers: Vec<_> = stored.iter().map(|p| p.part_number).collect();
@@ -1812,18 +1843,11 @@ async fn publish_group(
         }
         return Ok(results);
     }
-    // From here this transaction reads and writes published paths. Whoever
-    // inserts or deletes a cache's paths first takes its row for the totals
-    // the trigger updates, in ID order: publication, eviction, retention, and
-    // withdrawal then never wait on each other's path rows, and the checks
-    // below hold until commit. This does not conflict with the key share
-    // locks above, so it waits only for another writer of the same cache.
-    sqlx::query("SELECT FROM caches WHERE id=ANY($1) ORDER BY id FOR NO KEY UPDATE")
-        .bind(&cache_ids)
-        .execute(&mut *tx)
-        .await?;
-    // Then the sessions, in ID order. A bulk abort that got there first is
-    // seen by the conditional completion below.
+    // Lock only the sessions being completed, in ID order. Usage deltas are
+    // appended to `nix_cache_usage_deltas` by the `published_paths_totals`
+    // trigger, so concurrent Nix publications into the same cache do not
+    // serialize on `caches FOR NO KEY UPDATE`. A bulk abort that got there
+    // first is seen by the conditional completion below.
     lock_rows(
         &mut tx,
         &incoming
@@ -1878,25 +1902,12 @@ async fn publish_group(
             "Publication attempt expired or cancelled; retry",
         ));
     }
-    let existing: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT p.cache_id,p.store_path_hash FROM published_paths p \
-         JOIN jsonb_to_recordset($1) AS i(cache_id integer, store_path_hash text) \
-         ON p.cache_id=i.cache_id AND p.store_path_hash=i.store_path_hash",
-    )
-    .bind(input)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut seen: HashSet<_> = existing.into_iter().collect();
-    for item in &incoming {
-        let s = item.session;
-        if !seen.insert((s.cache_id, s.store_path_hash.clone())) {
-            results[item.ordinal].already_existed = true;
-        }
-    }
     // Deduplicate blobs separately from paths: multiple paths may share bytes,
     // and one batch may need both public and private pointers to those bytes.
     // The upsert locks each blob row it adopts, which is what excludes blob GC.
-    sqlx::query(
+    // Returning `(xmax <> 0)` determines `already_existed` atomically with the
+    // upsert, avoiding any TOCTOU race between concurrent publishers of the same path.
+    let published_rows: Vec<(i32, String, bool)> = sqlx::query_as(
         r#"
         WITH incoming AS (
             SELECT * FROM jsonb_to_recordset($1) AS i(
@@ -1931,8 +1942,22 @@ async fn publish_group(
             b.id,i.references_json,i.deriver,i.system FROM winners i JOIN blobs b USING(file_hash)
         ORDER BY i.cache_id,i.store_path_hash
         ON CONFLICT (cache_id,store_path_hash) DO UPDATE SET last_pushed_at=NOW()
+        RETURNING cache_id, store_path_hash, (xmax <> 0) AS existed
         "#,
-    ).bind(input).execute(&mut *tx).await?;
+    )
+    .bind(input)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut seen: HashSet<(i32, String)> = published_rows
+        .into_iter()
+        .filter_map(|(cache_id, hash, existed)| existed.then_some((cache_id, hash)))
+        .collect();
+    for item in &incoming {
+        let s = item.session;
+        if !seen.insert((s.cache_id, s.store_path_hash.clone())) {
+            results[item.ordinal].already_existed = true;
+        }
+    }
     // Completed replays need the immutable receipts, not their staging bytes.
     // Retire those exact keys with publication, never after a failed commit.
     // An abort or cancellation since the reload above must win: only sessions
@@ -1970,8 +1995,10 @@ async fn publish_group(
     match result {
         Ok(results) => {
             tx.commit().await?;
-            // Publication never checks quota. Eviction follows the commit.
+            // Publication never checks quota or updates `caches` totals inline.
+            // Eviction and single-flight totals compaction follow the commit.
             state.evictions.request(org);
+            state.totals.wake(state);
             Ok(results)
         }
         Err(error) => {
@@ -2810,7 +2837,7 @@ async fn seal_inline(
     let id = &input.session_id;
     let s = load(&state.pool, id, identity).await?;
     options.validate(&s)?;
-    if s.r2_upload_id.is_some() || s.part_size != Some(INLINE as i32) || s.nar_size > INLINE {
+    if !s.is_valid_inline() {
         return Err(error(409, "Not an inline upload"));
     }
     let receipt = Receipt {
@@ -2941,7 +2968,7 @@ async fn inline(
     let identity = &identity;
     let id = id.as_str();
     let s = load(&state.pool, id, identity).await?;
-    if s.r2_upload_id.is_some() || s.part_size != Some(INLINE as i32) || s.nar_size > INLINE {
+    if !s.is_valid_inline() {
         return Err(error(409, "Not an inline upload"));
     }
     let hash = request
@@ -3051,7 +3078,7 @@ async fn abort(
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    let provider = s.r2_upload_id.as_deref().filter(|upload| *upload != s.id);
+    let provider = s.provider_upload_id();
     if let (Some(key), Some(upload)) = (s.r2_upload_key.as_deref(), provider) {
         sqlx::query("INSERT INTO object_cleanup(is_private,key,upload_id) VALUES(TRUE,$1,$2) ON CONFLICT(is_private,key) DO UPDATE SET upload_id=EXCLUDED.upload_id")
             .bind(key).bind(upload).execute(&mut *tx).await?;

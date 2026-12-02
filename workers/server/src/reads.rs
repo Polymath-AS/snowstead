@@ -1,4 +1,4 @@
-use std::{io, time::SystemTime};
+use std::io;
 
 use axum::{
     body::Body,
@@ -12,18 +12,21 @@ use tokio_util::io::ReaderStream;
 use crate::{
     AppState,
     auth::authorize_read,
-    cache::{NAME_MAX, SLUG_MAX, sha256_hex, valid_name},
+    cache::{
+        NAME_MAX, SLUG_MAX, STREAM_CHUNK_BYTES, cache_path, empty_stream_body, etag_matches,
+        nix32_hash, sha256_hex, valid_name,
+    },
     error::ApiError,
     protocol_policy::CallerLimit,
     signing,
 };
 
 pub(crate) const INFO: &str = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
-const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 static ACCESS_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
 /// Stamp a publication the narinfo read found due. Readers skip this round
-/// trip while the stamp is fresh; the predicate still guards concurrent ones.
+/// trip while the stamp is fresh; SKIP LOCKED ensures concurrent readers,
+/// eviction, or retention never pile up behind a row lock.
 fn record_access(state: &AppState, cache: i32, hash: &str) {
     // LRU telemetry is best-effort, not part of delivering bytes. Bound tasks
     // rather than growing a per-path map or queue behind the database pool.
@@ -34,17 +37,20 @@ fn record_access(state: &AppState, cache: i32, hash: &str) {
     let hash = hash.to_owned();
     state.tasks.spawn(async move {
         let _permit = permit;
-        if sqlx::query!(
-            r#"
-            UPDATE published_paths
-            SET last_accessed_at = NOW()
-            WHERE cache_id = $1
-                AND store_path_hash = $2
-                AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')
-            "#,
-            cache,
-            hash,
+        if sqlx::query(
+            "UPDATE published_paths \
+             SET last_accessed_at = NOW() \
+             WHERE id = ( \
+                 SELECT id \
+                 FROM published_paths \
+                 WHERE cache_id = $1 \
+                     AND store_path_hash = $2 \
+                     AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes') \
+                 FOR NO KEY UPDATE SKIP LOCKED \
+             )",
         )
+        .bind(cache)
+        .bind(hash)
         .execute(&owned.pool)
         .await
         .is_err()
@@ -55,30 +61,10 @@ fn record_access(state: &AppState, cache: i32, hash: &str) {
 }
 
 /// Count an admitted private transfer at its start, for its full size.
+/// Concurrent downloads coalesce into one tracked flusher rather than
+/// contending on the same `bandwidth_daily` row lock.
 fn record_transfer(state: &AppState, org: &str, cache: i32, bytes: u64) {
-    // Metering is not part of delivering bytes, so it stays off the path to
-    // the first one. Tracked tasks still finish before a graceful shutdown.
-    let owned = state.clone();
-    let org = org.to_owned();
-    state.tasks.spawn(async move {
-        if sqlx::query!(
-            r#"
-            INSERT INTO bandwidth_daily (org_id, cache_id, product, day, bytes)
-            VALUES ($1, $2, 'nix', (NOW() AT TIME ZONE 'UTC')::date, $3)
-            ON CONFLICT (org_id, cache_id, product, day)
-            DO UPDATE SET bytes = bandwidth_daily.bytes + EXCLUDED.bytes
-            "#,
-            org,
-            cache,
-            bytes as i64,
-        )
-        .execute(&owned.pool)
-        .await
-        .is_err()
-        {
-            tracing::warn!("Recording Nix bandwidth failed");
-        }
-    });
+    state.bandwidth.record(state, org, cache, "nix", bytes);
 }
 
 fn missing(private: bool) -> Response {
@@ -263,39 +249,48 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
     {
         return Ok(missing(false));
     }
-    let narinfo = match rest {
+    enum NixPath<'a> {
+        CacheInfo,
+        Narinfo(&'a str),
+        Nar { hash: &'a str, compression: &'a str },
+        Unknown,
+    }
+    let nix_path = match rest {
+        ["nix-cache-info"] => NixPath::CacheInfo,
         [file] => file
             .strip_suffix(".narinfo")
-            .filter(|hash| hash.len() == 32 && hash.bytes().all(|b| NIX32.contains(&b))),
-        _ => None,
-    };
-    let blob = match rest {
+            .filter(|hash| nix32_hash(hash))
+            .map_or(NixPath::Unknown, NixPath::Narinfo),
         ["nar", hash, file] => file
             .strip_suffix(".nar")
             .filter(|compression| valid_blob(hash, compression))
-            .map(|compression| (*hash, compression)),
-        _ => None,
+            .map_or(NixPath::Unknown, |compression| NixPath::Nar {
+                hash,
+                compression,
+            }),
+        _ => NixPath::Unknown,
     };
     // One statement admits the cache and reads what the request names, so a
     // public read is a single round trip whether or not the path exists.
-    let (cache, key) = match blob {
-        Some((hash, compression)) => scoped_nar(&state, name, slug, hash, compression).await?,
-        None => (scoped_cache(&state, name, slug, narinfo).await?, None),
+    let (cache, key) = match nix_path {
+        NixPath::Nar { hash, compression } => {
+            scoped_nar(&state, name, slug, hash, compression).await?
+        }
+        NixPath::Narinfo(hash) => (scoped_cache(&state, name, slug, Some(hash)).await?, None),
+        NixPath::CacheInfo | NixPath::Unknown => {
+            (scoped_cache(&state, name, slug, None).await?, None)
+        }
     };
     let Some(cache) = cache else {
         return Ok(missing(false));
     };
     let (id, org) = (cache.id, cache.org_id.as_str());
     let private = !cache.is_public;
+    let path = cache_path(slug, name);
     // Nothing read about the path is used, or changes the response, until a
     // private cache's caller is authorized.
     if private {
         authorize_read(&request.headers, &state, id, name, org).await?;
-        let path = if slug == "default" {
-            name.to_owned()
-        } else {
-            format!("{slug}/{name}")
-        };
         let ip = client_ip.as_deref().unwrap_or("unknown");
         state
             .protocol_limits
@@ -306,13 +301,8 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
     if cache.slug != slug {
         return Ok(missing(private));
     }
-    let cache_path = if slug == "default" {
-        name.to_owned()
-    } else {
-        format!("{slug}/{name}")
-    };
-    match rest {
-        ["nix-cache-info"] => Ok((
+    match nix_path {
+        NixPath::CacheInfo => Ok((
             [
                 ("content-type", "text/x-nix-cache-info"),
                 (
@@ -328,18 +318,15 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
             INFO,
         )
             .into_response()),
-        [file] if file.ends_with(".narinfo") => {
-            let Some(hash) = narinfo else {
-                return Ok(missing(private));
-            };
+        NixPath::Narinfo(hash) => {
             let stamp_due = cache.stamp_due;
-            let response = scoped_narinfo(&state, &request, cache, &cache_path, hash)?;
+            let response = scoped_narinfo(&state, &request, cache, &path, hash)?;
             if stamp_due && response.status().is_success() {
                 record_access(&state, id, hash);
             }
             Ok(response)
         }
-        ["nar", _, file] if file.ends_with(".nar") => {
+        NixPath::Nar { .. } => {
             let Some(key) = key else {
                 return Ok(missing(private));
             };
@@ -354,7 +341,7 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
             )
             .await
         }
-        _ => Ok(missing(private)),
+        NixPath::Unknown => Ok(missing(private)),
     }
 }
 
@@ -512,7 +499,7 @@ async fn nar(
     }
     let body = reader.map_or_else(Body::empty, |reader| {
         Body::from_stream(crate::profile_stream!(
-            ReaderStream::with_capacity(reader, 256 * 1024),
+            ReaderStream::with_capacity(reader, STREAM_CHUNK_BYTES),
             label = "reads.nar_body"
         ))
     });
@@ -636,15 +623,13 @@ fn scoped_narinfo(
     let etag = format!("\"{}\"", hex::encode(Sha256::digest(body.as_bytes())));
     // Key activation can change these bytes without changing publication time.
     // There is no truthful Last-Modified, so date preconditions are ignored.
-    let status = precondition(&request.headers, &etag, None);
+    let status = precondition(&request.headers, &etag);
     let size = body.len();
     let body = if status == StatusCode::OK && request.method == Method::GET {
         Body::from(body)
     } else {
         // Do not let Axum infer a misleading Content-Length: 0 on a 304.
-        Body::from_stream(futures_util::stream::empty::<
-            Result<axum::body::Bytes, io::Error>,
-        >())
+        empty_stream_body()
     };
     let mut response = (
         status,
@@ -671,38 +656,11 @@ fn scoped_narinfo(
     Ok(response)
 }
 
-fn precondition(headers: &HeaderMap, etag: &str, modified: Option<&str>) -> StatusCode {
+fn precondition(headers: &HeaderMap, etag: &str) -> StatusCode {
     let value = |key| headers.get(key).and_then(|v| v.to_str().ok());
-    let matches = |text: &str, weak: bool| {
-        text.split(',').any(|tag| {
-            let tag = tag.trim();
-            tag == "*"
-                || if weak {
-                    tag.strip_prefix("W/").unwrap_or(tag) == etag
-                } else {
-                    tag == etag
-                }
-        })
-    };
-    let time = |value: Option<&str>| value.and_then(|v| httpdate::parse_http_date(v).ok());
-    let modified: Option<SystemTime> = time(modified);
-    let failed = if let Some(tag) = value(header::IF_MATCH) {
-        !matches(tag, false)
-    } else {
-        modified
-            .zip(time(value(header::IF_UNMODIFIED_SINCE)))
-            .is_some_and(|(a, b)| a > b)
-    };
-    let unchanged = if let Some(tag) = value(header::IF_NONE_MATCH) {
-        matches(tag, true)
-    } else {
-        modified
-            .zip(time(value(header::IF_MODIFIED_SINCE)))
-            .is_some_and(|(a, b)| a <= b)
-    };
-    if failed {
+    if value(header::IF_MATCH).is_some_and(|tag| !etag_matches(tag, etag, false)) {
         StatusCode::PRECONDITION_FAILED
-    } else if unchanged {
+    } else if value(header::IF_NONE_MATCH).is_some_and(|tag| etag_matches(tag, etag, true)) {
         StatusCode::NOT_MODIFIED
     } else {
         StatusCode::OK

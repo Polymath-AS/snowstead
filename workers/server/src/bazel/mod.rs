@@ -21,13 +21,13 @@ use tokio_util::io::ReaderStream;
 
 use crate::{
     AppState,
-    authz::{self, Access, Action, Protocol, Resource},
+    authz::{Protocol, Resource},
     cache,
     error::ApiError,
-    protocol_policy::CallerLimit,
     wake::{Pace, Turn, Wake},
 };
 use proto::build::bazel::remote::execution::v2::{ActionResult, Digest, Tree};
+use store::Kind;
 
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 
@@ -338,23 +338,15 @@ async fn open(
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(cache::not_found)?;
-    if write || !target.public {
-        let principal = cache::caller(
-            state,
-            headers,
-            if write {
-                CallerLimit::Push
-            } else {
-                CallerLimit::Read
-            },
-        )
-        .await?;
-        authz::authorize(
-            &principal,
-            Action::Use(Protocol::Bazel.permission(Access::of(write))),
-            &Resource::cache(&target.org, target.id, name),
-        )?;
-    }
+    cache::authorize_protocol(
+        state,
+        headers,
+        Protocol::Bazel,
+        &Resource::cache(&target.org, target.id, name),
+        target.public,
+        write,
+    )
+    .await?;
     if write && !target.public && !target.private_caches {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -396,7 +388,11 @@ async fn blob(store: &store::Store, digest: &Digest) -> Result<Option<Vec<u8>>, 
             "Invalid metadata digest",
         ));
     }
-    let Some(mut object) = store.read("cas", &digest.hash).await.map_err(failure)? else {
+    let Some(mut object) = store
+        .read_kind(Kind::Cas, &digest.hash)
+        .await
+        .map_err(failure)?
+    else {
         return Ok(None);
     };
     if object.metadata.size != digest.size_bytes as u64 {
@@ -531,7 +527,7 @@ async fn complete(store: &store::Store, result: &ActionResult) -> Result<bool, A
         }
         Ok::<_, ApiError>(
             store
-                .stat("cas", &digest.hash)
+                .stat_kind(Kind::Cas, &digest.hash)
                 .await
                 .map_err(failure)?
                 .is_some_and(|object| object.size == digest.size_bytes as u64),
@@ -546,16 +542,86 @@ async fn complete(store: &store::Store, result: &ActionResult) -> Result<bool, A
     Ok(true)
 }
 
+/// Outcome of reading and validating a cached ActionResult (shared by HTTP
+/// and gRPC so both enforce `MAX_METADATA`, protobuf decoding, and CAS
+/// completeness in the same order).
+pub(super) enum ActionRead {
+    Found {
+        bytes: Vec<u8>,
+        result: Box<ActionResult>,
+    },
+    Missing,
+    TooLarge,
+    InvalidEncoding,
+    Incomplete,
+}
+
+pub(super) async fn read_action_result(
+    store: &store::Store,
+    hash: &str,
+) -> Result<ActionRead, ApiError> {
+    let Some(mut object) = store.read_kind(Kind::Ac, hash).await.map_err(failure)? else {
+        return Ok(ActionRead::Missing);
+    };
+    if object.metadata.size > MAX_METADATA as u64 {
+        return Ok(ActionRead::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    object
+        .reader
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(failure)?;
+    let Ok(result) = ActionResult::decode(bytes.as_slice()) else {
+        return Ok(ActionRead::InvalidEncoding);
+    };
+    if !complete(store, &result).await? {
+        return Ok(ActionRead::Incomplete);
+    }
+    Ok(ActionRead::Found {
+        bytes,
+        result: Box::new(result),
+    })
+}
+
+/// Outcome of validating and storing an ActionResult. Enforces `MAX_METADATA`
+/// before running the potentially expensive `complete()` tree walk.
+pub(super) enum ActionWrite {
+    Stored,
+    TooLarge,
+    Incomplete,
+}
+
+pub(super) async fn write_action_result(
+    store: &store::Store,
+    hash: &str,
+    bytes: Vec<u8>,
+    result: &ActionResult,
+) -> Result<ActionWrite, ApiError> {
+    if bytes.len() > MAX_METADATA {
+        return Ok(ActionWrite::TooLarge);
+    }
+    if !complete(store, result).await? {
+        return Ok(ActionWrite::Incomplete);
+    }
+    let size = bytes.len() as u64;
+    store
+        .write_kind(Kind::Ac, hash, size, Body::from(bytes))
+        .await
+        .map_err(failure)?;
+    Ok(ActionWrite::Stored)
+}
+
 async fn http(
     State(state): State<AppState>,
     Path((slug, name, kind, digest)): Path<(String, String, String, String)>,
     method: Method,
     request: Request,
 ) -> Result<Response, ApiError> {
-    if !crate::artifacts::literal(request.uri().path(), &slug, &name)
-        || !matches!(kind.as_str(), "cas" | "ac")
-        || !cache::sha256_hex(&digest)
-    {
+    let Some(kind) = Kind::parse(&kind) else {
+        return Err(cache::not_found());
+    };
+    if !cache::literal(request.uri().path(), &slug, &name) || !cache::sha256_hex(&digest) {
         return Err(cache::not_found());
     }
     let (parts, body) = request.into_parts();
@@ -570,7 +636,7 @@ async fn http(
     .await?;
     if method == Method::PUT {
         let size = cache::content_length(&parts.headers, store.max_blob_size())?;
-        let body = if kind == "ac" {
+        if kind == Kind::Ac {
             let bytes = to_bytes(body, MAX_METADATA).await.map_err(|_| {
                 ApiError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -583,25 +649,32 @@ async fn http(
                     "Content length mismatch",
                 ));
             }
-            let result = ActionResult::decode(bytes.clone())
+            let result = ActionResult::decode(bytes.as_ref())
                 .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid action result"))?;
-            if !complete(&store, &result).await? {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "Action result references missing blobs",
-                ));
+            match write_action_result(&store, &digest, bytes.to_vec(), &result).await? {
+                ActionWrite::Stored => {}
+                ActionWrite::TooLarge => {
+                    return Err(ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Action result exceeds metadata limit",
+                    ));
+                }
+                ActionWrite::Incomplete => {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Action result references missing blobs",
+                    ));
+                }
             }
-            Body::from(bytes)
         } else {
-            body
-        };
-        store
-            .write(&kind, &digest, size, body)
-            .await
-            .map_err(failure)?;
+            store
+                .write_kind(Kind::Cas, &digest, size, body)
+                .await
+                .map_err(failure)?;
+        }
         return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
     }
-    let cache_control = if public && kind == "cas" {
+    let cache_control = if public && kind == Kind::Cas {
         // CDN bytes may be reused only after origin authorization and existence
         // revalidation. A visibility change therefore needs no purge race.
         "public, no-cache, must-revalidate, no-transform"
@@ -609,9 +682,10 @@ async fn http(
         "no-store"
     };
     let etag = format!("\"{digest}\"");
-    if kind == "cas" && (method == Method::HEAD || parts.headers.get("if-none-match").is_some()) {
+    if kind == Kind::Cas && (method == Method::HEAD || parts.headers.get("if-none-match").is_some())
+    {
         let metadata = store
-            .stat(&kind, &digest)
+            .stat_kind(Kind::Cas, &digest)
             .await
             .map_err(failure)?
             .ok_or_else(cache::not_found)?;
@@ -619,18 +693,23 @@ async fn http(
             .headers
             .get("if-none-match")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value.split(',').map(str::trim).any(|value| {
-                    value == etag || value == "*" || value.strip_prefix("W/") == Some(etag.as_str())
-                })
-            });
-        if matches || method == Method::HEAD {
+            .is_some_and(|value| cache::etag_matches(value, &etag, true));
+        if matches {
             return Ok((
-                if matches {
-                    StatusCode::NOT_MODIFIED
-                } else {
-                    StatusCode::OK
-                },
+                StatusCode::NOT_MODIFIED,
+                [
+                    ("etag", etag.as_str()),
+                    ("cache-control", cache_control),
+                    ("cloudflare-cdn-cache-control", cache_control),
+                    ("content-type", "application/octet-stream"),
+                ],
+                cache::empty_stream_body(),
+            )
+                .into_response());
+        }
+        if method == Method::HEAD {
+            return Ok((
+                StatusCode::OK,
                 [
                     ("etag", etag.as_str()),
                     ("cache-control", cache_control),
@@ -638,39 +717,38 @@ async fn http(
                     ("content-length", &metadata.size.to_string()),
                     ("content-type", "application/octet-stream"),
                 ],
+                cache::empty_stream_body(),
             )
                 .into_response());
         }
     }
-    let mut object = store
-        .read(&kind, &digest)
-        .await
-        .map_err(failure)?
-        .ok_or_else(cache::not_found)?;
-    let size = object.metadata.size;
-    let body = if kind == "ac" {
-        if size > MAX_METADATA as u64 {
+    let (size, body) = if kind == Kind::Ac {
+        let ActionRead::Found { bytes, .. } = read_action_result(&store, &digest).await? else {
             return Err(cache::not_found());
-        }
-        let mut bytes = Vec::new();
-        object
-            .reader
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(failure)?;
-        let result = ActionResult::decode(bytes.as_slice()).map_err(|_| cache::not_found())?;
-        if !complete(&store, &result).await? {
-            return Err(cache::not_found());
-        }
-        if method == Method::HEAD {
-            Body::empty()
+        };
+        let size = bytes.len() as u64;
+        let body = if method == Method::HEAD {
+            cache::empty_stream_body()
         } else {
             Body::from(bytes)
-        }
-    } else if method == Method::HEAD {
-        Body::empty()
+        };
+        (size, body)
     } else {
-        Body::from_stream(ReaderStream::with_capacity(object.reader, 256 * 1024))
+        let object = store
+            .read_kind(Kind::Cas, &digest)
+            .await
+            .map_err(failure)?
+            .ok_or_else(cache::not_found)?;
+        let size = object.metadata.size;
+        let body = if method == Method::HEAD {
+            cache::empty_stream_body()
+        } else {
+            Body::from_stream(ReaderStream::with_capacity(
+                object.reader,
+                cache::STREAM_CHUNK_BYTES,
+            ))
+        };
+        (size, body)
     };
     Ok((
         [

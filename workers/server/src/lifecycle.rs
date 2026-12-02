@@ -234,6 +234,64 @@ text_states!(PinKeep {
     Days => "days",
 });
 
+/// SQLx text codec wrapper for [`snowstead_protocol::PushJobState`], guarded by
+/// `push_jobs_state_check` in `migrations/0012_push_job_completion.sql`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DbPushJobState(pub(crate) snowstead_protocol::PushJobState);
+
+impl Type<Postgres> for DbPushJobState {
+    fn type_info() -> PgTypeInfo {
+        <&str as Type<Postgres>>::type_info()
+    }
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        <&str as Type<Postgres>>::compatible(ty)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for DbPushJobState {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        let text = <&str as Decode<Postgres>>::decode(value)?;
+        snowstead_protocol::PushJobState::try_from(text)
+            .map(Self)
+            .map_err(Into::into)
+    }
+}
+
+impl Encode<'_, Postgres> for DbPushJobState {
+    fn encode_by_ref(&self, buffer: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        <&str as Encode<Postgres>>::encode(self.0.as_str(), buffer)
+    }
+}
+
+/// SQLx text codec wrapper for [`snowstead_protocol::PushJobMode`], guarded by
+/// `push_jobs.mode` CHECK in `migrations/0004_push_manifests.sql`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DbPushJobMode(pub(crate) snowstead_protocol::PushJobMode);
+
+impl Type<Postgres> for DbPushJobMode {
+    fn type_info() -> PgTypeInfo {
+        <&str as Type<Postgres>>::type_info()
+    }
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        <&str as Type<Postgres>>::compatible(ty)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for DbPushJobMode {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        let text = <&str as Decode<Postgres>>::decode(value)?;
+        snowstead_protocol::PushJobMode::try_from(text)
+            .map(Self)
+            .map_err(Into::into)
+    }
+}
+
+impl Encode<'_, Postgres> for DbPushJobMode {
+    fn encode_by_ref(&self, buffer: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        <&str as Encode<Postgres>>::encode(self.0.as_str(), buffer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +344,22 @@ mod tests {
         kinds.sort();
         assert_eq!(kinds, sorted(PinKeep::ALL.iter().map(|s| s.as_str())));
         assert!(CONSTRAINTS.contains("keep_kind = 'forever' AND keep_value IS NULL"));
+
+        let push_completion = include_str!("../migrations/0012_push_job_completion.sql");
+        assert!(push_completion.contains("state IN ('building','sealed','cancelled','completed')"));
+        for state in [
+            snowstead_protocol::PushJobState::Building,
+            snowstead_protocol::PushJobState::Sealed,
+            snowstead_protocol::PushJobState::Cancelled,
+            snowstead_protocol::PushJobState::Completed,
+        ] {
+            assert_eq!(
+                snowstead_protocol::PushJobState::try_from(state.as_str()),
+                Ok(state)
+            );
+        }
+        let push_manifests = include_str!("../migrations/0004_push_manifests.sql");
+        assert!(push_manifests.contains("mode IN ('closure','selected')"));
     }
 
     #[test]

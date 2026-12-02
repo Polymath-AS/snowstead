@@ -259,19 +259,10 @@ async fn release(
     let blocked = result
         .as_ref()
         .is_err_and(|e| matches!(e.status.as_u16(), 400 | 401 | 403 | 404));
-    let waiting = !matches!(result, Ok(n) if *n > 0);
-    let failures = if waiting {
-        (claim.failures + 1).min(6)
-    } else {
-        0
-    };
+    let failures = (claim.failures + 1).min(6);
     // 50–1000 ms exponential backoff with jitter, outside all SQL/slot ownership.
     let jitter = (uuid::Uuid::now_v7().as_u128() % 26) as i32;
-    let delay = if waiting {
-        (25 * (1 << failures) + jitter).min(1000)
-    } else {
-        0
-    };
+    let delay = (25 * (1 << failures) + jitter).min(1000);
     sqlx::query(
         "UPDATE push_jobs SET work_id=NULL,work_expires_at=NULL,work_blocked=$4, \
         work_failures=$5,work_at=clock_timestamp()+$6*INTERVAL '1 millisecond',work_members=$7 \

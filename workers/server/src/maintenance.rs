@@ -34,10 +34,21 @@ const BUSY: Duration = Duration::from_secs(1);
 const TOKEN_EXPIRY_MARGIN_SECONDS: i64 = 5;
 static RUNNING: Mutex<()> = Mutex::const_new(());
 
+/// Explicit state of an `object_cleanup` scan pass.
 #[derive(Default)]
-struct CleanupCursor {
-    after: i64,
-    through: i64,
+enum CleanupPass {
+    #[default]
+    Idle,
+    Scanning {
+        after: i64,
+        through: i64,
+    },
+}
+
+impl CleanupPass {
+    fn has_more(&self) -> bool {
+        matches!(self, Self::Scanning { after, through } if after < through)
+    }
 }
 
 /// Drain durable retirement work independently of the slow discovery sweep.
@@ -52,7 +63,7 @@ struct CleanupCursor {
 /// idle period, which is how late an expiry here can now run. A pass
 /// that only failed backs off instead.
 pub(crate) async fn drain(state: AppState, stopped: CancellationToken) {
-    let mut cursor = CleanupCursor::default();
+    let mut pass = CleanupPass::Idle;
     let mut failures = crate::wake::Backoff::default();
     while !stopped.is_cancelled() {
         let mut counts = Counts::default();
@@ -78,15 +89,22 @@ pub(crate) async fn drain(state: AppState, stopped: CancellationToken) {
             &mut counts.orphan_objects,
             &mut counts.failed_stages,
             "object cleanup",
-            cleanup_objects(&state, &mut cursor).await,
+            cleanup_objects(&state, &mut pass).await,
         );
-        let retired = counts.push_jobs + counts.sessions + counts.orphan_objects > 0;
+        let mut compacted = 0u64;
+        record(
+            &mut compacted,
+            &mut counts.failed_stages,
+            "cache totals compaction",
+            compact_cache_totals(&state.pool).await,
+        );
+        let retired = counts.push_jobs + counts.sessions + counts.orphan_objects + compacted > 0;
         let pause = if retired {
             failures.reset();
             BUSY
         } else if counts.failed_stages > 0 {
             failures.next()
-        } else if cursor.after < cursor.through {
+        } else if pass.has_more() {
             BUSY
         } else {
             failures.reset();
@@ -184,6 +202,13 @@ async fn run_bounded(state: &AppState, session_pages: usize) -> anyhow::Result<C
         "blobs",
         blobs(state).await,
     );
+    let mut compacted = 0u64;
+    record(
+        &mut compacted,
+        &mut counts.failed_stages,
+        "cache totals compaction",
+        compact_cache_totals(&state.pool).await,
+    );
     for (private, prefix) in [(false, "nar/objects/"), (true, "nars/objects/")] {
         record(
             &mut counts.orphan_objects,
@@ -197,7 +222,7 @@ async fn run_bounded(state: &AppState, session_pages: usize) -> anyhow::Result<C
         &mut counts.failed_stages,
         "object cleanup",
         async {
-            let mut cursor = CleanupCursor::default();
+            let mut cursor = CleanupPass::default();
             let mut count = 0;
             let mut failed = false;
             for _ in 0..BATCHES {
@@ -205,7 +230,7 @@ async fn run_bounded(state: &AppState, session_pages: usize) -> anyhow::Result<C
                     Ok(n) => count += n,
                     Err(_) => failed = true,
                 }
-                if cursor.after >= cursor.through {
+                if !cursor.has_more() {
                     break;
                 }
             }
@@ -240,6 +265,63 @@ fn record(count: &mut u64, failures: &mut u64, stage: &'static str, result: anyh
             );
         }
     }
+}
+
+/// Fold committed `nix_cache_usage_deltas` rows into `caches(path_count, size)`
+/// in a single non-blocking SQL statement. Skips any `caches` row currently
+/// held by eviction, retention, or management (`FOR NO KEY UPDATE SKIP LOCKED`),
+/// so background compaction never queues behind or delays request writers.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+pub(crate) async fn compact_cache_totals(pool: &PgPool) -> anyhow::Result<u64> {
+    const DELTA_BATCH: i64 = 10_000;
+    let mut total_folded = 0u64;
+    for _ in 0..BATCHES {
+        let folded: i64 = sqlx::query_scalar(
+            "WITH unlocked AS ( \
+                 SELECT id \
+                 FROM caches \
+                 WHERE id IN (SELECT DISTINCT cache_id FROM nix_cache_usage_deltas) \
+                 ORDER BY id \
+                 FOR NO KEY UPDATE SKIP LOCKED \
+             ), \
+             batch AS ( \
+                 SELECT d.id \
+                 FROM nix_cache_usage_deltas d \
+                 JOIN unlocked u ON u.id = d.cache_id \
+                 ORDER BY d.id \
+                 LIMIT $1 \
+                 FOR UPDATE OF d SKIP LOCKED \
+             ), \
+             folded AS ( \
+                 DELETE FROM nix_cache_usage_deltas d \
+                 USING batch b \
+                 WHERE d.id = b.id \
+                 RETURNING d.cache_id, d.path_delta, d.size_delta \
+             ), \
+             totals AS ( \
+                 SELECT cache_id, SUM(path_delta)::bigint AS n, SUM(size_delta)::bigint AS bytes \
+                 FROM folded \
+                 GROUP BY cache_id \
+             ), \
+             updated AS ( \
+                 UPDATE caches c \
+                 SET path_count = c.path_count + t.n, \
+                     size = c.size + t.bytes \
+                 FROM totals t \
+                 WHERE c.id = t.cache_id \
+             ) \
+             SELECT count(*)::bigint FROM folded",
+        )
+        .bind(DELTA_BATCH)
+        .fetch_one(pool)
+        .await?;
+        let batch_count = folded.max(0) as u64;
+        total_folded += batch_count;
+        if batch_count < DELTA_BATCH as u64 {
+            break;
+        }
+    }
+    Ok(total_folded)
 }
 
 /// Sweeps give way to request writers at once and bound every statement.
@@ -1164,23 +1246,39 @@ async fn orphan_nars(state: &AppState, private: bool, prefix: &str) -> anyhow::R
 
 /// Retired keys are never adopted again. Duplicate deletion after a crash is
 /// safe, so no database transaction or worker lease spans storage I/O.
-async fn cleanup_objects(state: &AppState, cursor: &mut CleanupCursor) -> anyhow::Result<u64> {
-    if cursor.after >= cursor.through {
-        // Freeze this pass's endpoint so continuous arrivals cannot postpone
-        // retries forever. A restart can safely begin another pass at zero.
-        cursor.through = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM object_cleanup")
-            .fetch_one(&state.pool)
-            .await?;
-        cursor.after = 0;
-    }
+async fn cleanup_objects(state: &AppState, pass: &mut CleanupPass) -> anyhow::Result<u64> {
+    let (after, through) = match *pass {
+        CleanupPass::Scanning { after, through } if after < through => (after, through),
+        CleanupPass::Idle | CleanupPass::Scanning { .. } => {
+            // Freeze this pass's endpoint so continuous arrivals cannot postpone
+            // retries forever. A restart can safely begin another pass at zero.
+            let through: i64 = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM object_cleanup")
+                .fetch_one(&state.pool)
+                .await?;
+            *pass = CleanupPass::Scanning { after: 0, through };
+            (0, through)
+        }
+    };
     let jobs: Vec<(i64, bool, String, Option<String>)> = sqlx::query_as(
         "SELECT id,is_private,key,upload_id FROM object_cleanup WHERE id>$1 AND id<=$2 ORDER BY id LIMIT $3",
-    ).bind(cursor.after).bind(cursor.through).bind(BATCH).fetch_all(&state.pool).await?;
+    )
+    .bind(after)
+    .bind(through)
+    .bind(BATCH)
+    .fetch_all(&state.pool)
+    .await?;
     let Some(last) = jobs.last() else {
-        cursor.after = cursor.through;
+        *pass = CleanupPass::Idle;
         return Ok(0);
     };
-    cursor.after = last.0;
+    *pass = if last.0 >= through {
+        CleanupPass::Idle
+    } else {
+        CleanupPass::Scanning {
+            after: last.0,
+            through,
+        }
+    };
     let results = stream::iter(jobs)
         .map(|(id, private, key, upload)| async move {
             let result: anyhow::Result<()> = async {
@@ -1344,7 +1442,7 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
-        let mut cursor = CleanupCursor::default();
+        let mut cursor = CleanupPass::default();
         assert!(cleanup_objects(&state, &mut cursor).await.is_err());
         state
             .storage
@@ -1862,7 +1960,7 @@ mod tests {
                 .unwrap();
         assert_eq!(queued, 0);
         assert_eq!(blobs(&state).await.unwrap(), 0);
-        cleanup_objects(&state, &mut CleanupCursor::default())
+        cleanup_objects(&state, &mut CleanupPass::default())
             .await
             .unwrap();
         let hashes: Vec<String> =
@@ -1968,7 +2066,7 @@ mod tests {
         );
         // A failed retirement cannot delete bytes or leave a cleanup job.
         assert_eq!(
-            cleanup_objects(&state, &mut CleanupCursor::default())
+            cleanup_objects(&state, &mut CleanupPass::default())
                 .await
                 .unwrap(),
             0
@@ -2007,7 +2105,7 @@ mod tests {
         assert_eq!(blob_batch(&state).await.unwrap(), 1);
         assert_eq!(blob_batch(&state).await.unwrap(), 0);
         assert_eq!(
-            cleanup_objects(&state, &mut CleanupCursor::default())
+            cleanup_objects(&state, &mut CleanupPass::default())
                 .await
                 .unwrap(),
             2
@@ -2280,7 +2378,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            cleanup_objects(&restarted, &mut CleanupCursor::default())
+            cleanup_objects(&restarted, &mut CleanupPass::default())
                 .await
                 .unwrap(),
             3
@@ -2298,13 +2396,13 @@ mod tests {
             1
         );
         assert_eq!(
-            cleanup_objects(&restarted, &mut CleanupCursor::default())
+            cleanup_objects(&restarted, &mut CleanupPass::default())
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            cleanup_objects(&restarted, &mut CleanupCursor::default())
+            cleanup_objects(&restarted, &mut CleanupPass::default())
                 .await
                 .unwrap(),
             0
@@ -2429,7 +2527,7 @@ mod tests {
         );
         assert_eq!(sessions(&state, SESSION_PAGES).await.unwrap(), 1);
         orphan_page(&state, "staging/", None).await.unwrap();
-        cleanup_objects(&state, &mut CleanupCursor::default())
+        cleanup_objects(&state, &mut CleanupPass::default())
             .await
             .unwrap();
         assert!(
@@ -2450,7 +2548,7 @@ mod tests {
         // The unstaged upload was not adopted as a blob, so nothing can
         // collect its bytes.
         assert_eq!(blobs(&state).await.unwrap(), 0);
-        cleanup_objects(&state, &mut CleanupCursor::default())
+        cleanup_objects(&state, &mut CleanupPass::default())
             .await
             .unwrap();
         assert!(
@@ -2535,7 +2633,7 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(retained.as_deref(), Some(upload.as_str()));
-            cleanup_objects(&state, &mut CleanupCursor::default())
+            cleanup_objects(&state, &mut CleanupPass::default())
                 .await
                 .unwrap();
             assert!(
@@ -2584,7 +2682,7 @@ mod tests {
                     .unwrap(),
                 1
             );
-            cleanup_objects(&state, &mut CleanupCursor::default())
+            cleanup_objects(&state, &mut CleanupPass::default())
                 .await
                 .unwrap();
             assert!(

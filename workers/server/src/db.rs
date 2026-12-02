@@ -32,16 +32,15 @@
 //! 3. `api_tokens` rows: FOR SHARE by whoever acts on a token's authority,
 //!    exclusively by revocation.
 //! 4. `upload_finalization_batches` rows, by ID.
-//! 5. Cache totals: `caches` rows FOR NO KEY UPDATE, by ID, before the first
-//!    `published_paths` row of those caches is read for a decision, inserted,
-//!    or deleted, and before a job is authorized, which starts its protection
-//!    of published members. The totals trigger takes this lock anyway; taking
-//!    it first, in order, serializes publication, eviction, retention, job
-//!    authorization, and withdrawal per cache and keeps them from waiting on
-//!    each other's path rows. The evictor takes every cache of its
-//!    organization, so the usage it then reads cannot shrink under it. This
-//!    lock does not conflict with FOR KEY SHARE, so policy holders never
-//!    wait on it, and a policy writer's FOR UPDATE excludes it.
+//! 5. Cache totals & deletion fences: `caches` rows FOR NO KEY UPDATE, by ID,
+//!    taken by eviction, retention, job authorization, and the background
+//!    `nix_cache_usage_deltas` compactor. Nix publication itself appends to
+//!    `nix_cache_usage_deltas` and only holds `caches` FOR KEY SHARE NOWAIT, so
+//!    concurrent publications into the same cache never serialize on `caches`.
+//!    The evictor takes every cache of its organization, so the usage it then
+//!    reads cannot shrink under it. FOR NO KEY UPDATE does not conflict with
+//!    FOR KEY SHARE, so policy holders and publishers never wait on it, while a
+//!    policy writer's FOR UPDATE excludes both.
 //! 6. `upload_sessions` rows, by ID, then their parts, receipts, candidates,
 //!    and job members.
 //! 7. `blob_objects` by file hash, then `published_paths`, then compiler

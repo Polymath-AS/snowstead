@@ -12,13 +12,7 @@ use sha2::{Digest, Sha256};
 use snowstead_cache_types::Compiler;
 use tokio_util::io::ReaderStream;
 
-use crate::{
-    AppState,
-    authz::{self, Action, Resource},
-    cache,
-    error::ApiError,
-    protocol_policy::{Admission, CallerLimit},
-};
+use crate::{AppState, authz::Resource, cache, error::ApiError, protocol_policy::Admission};
 
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -43,6 +37,24 @@ struct Entry {
     uploaded_at: Option<DateTime<Utc>>,
     expires_at: DateTime<Utc>,
     access_due: bool,
+}
+
+/// Explicit lifecycle phase of a compiler artifact row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtifactPhase {
+    Reserved,
+    Stored(DateTime<Utc>),
+    Published(DateTime<Utc>),
+}
+
+impl Entry {
+    fn phase(&self) -> ArtifactPhase {
+        match (self.stored_at, self.uploaded_at) {
+            (_, Some(at)) => ArtifactPhase::Published(at),
+            (Some(at), None) => ArtifactPhase::Stored(at),
+            (None, None) => ArtifactPhase::Reserved,
+        }
+    }
 }
 
 fn error(status: StatusCode, message: &str) -> ApiError {
@@ -98,14 +110,6 @@ impl Access {
     }
 }
 
-/// Protocols accept only literal paths: `Path` decodes captures, so a
-/// percent-encoded name or digest must not reach the lookup.
-pub fn literal(pathname: &str, slug: &str, name: &str) -> bool {
-    !pathname.contains('%')
-        && cache::valid_name(slug, cache::SLUG_MAX)
-        && cache::valid_name(name, cache::NAME_MAX)
-}
-
 /// The shared entry to a compiler cache, after the protocol has parsed its
 /// own grammar: admission, lookup, then authorization.
 pub async fn open(
@@ -127,7 +131,15 @@ pub async fn open(
     let target = target(state, slug, name, product, action)
         .await?
         .ok_or_else(cache::not_found)?;
-    authorize(state, headers, &target, name, product, write).await?;
+    cache::authorize_protocol(
+        state,
+        headers,
+        product.protocol(),
+        &Resource::cache(&target.org, target.cache_id, name),
+        target.public,
+        write,
+    )
+    .await?;
     Ok(Access {
         target,
         product,
@@ -203,36 +215,6 @@ async fn target(
             .await?
         }
     })
-}
-
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn authorize(
-    state: &AppState,
-    headers: &HeaderMap,
-    target: &Target,
-    name: &str,
-    product: Compiler,
-    write: bool,
-) -> Result<(), ApiError> {
-    if !write && target.public {
-        return Ok(());
-    }
-    let limit = if write {
-        CallerLimit::Push
-    } else {
-        CallerLimit::Read
-    };
-    let principal = cache::caller(state, headers, limit).await?;
-    authz::authorize(
-        &principal,
-        Action::Use(
-            product
-                .protocol()
-                .permission(snowstead_cache_types::Access::of(write)),
-        ),
-        &Resource::cache(&target.org, target.cache_id, name),
-    )?;
-    Ok(())
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -416,7 +398,7 @@ async fn download(
     }
     let body = reader.map_or_else(Body::empty, |reader| {
         Body::from_stream(crate::profile_stream!(
-            ReaderStream::new(reader),
+            ReaderStream::with_capacity(reader, cache::STREAM_CHUNK_BYTES),
             label = "artifacts.download_body"
         ))
     });
@@ -674,11 +656,7 @@ async fn reserve(
         .map_err(lock_error)?,
     };
     let existing = match existing {
-        Some(entry)
-            if entry.stored_at.is_some()
-                || entry.uploaded_at.is_some()
-                || size <= entry.size as u64 =>
-        {
+        Some(entry) if entry.phase() != ArtifactPhase::Reserved || size <= entry.size as u64 => {
             tx.commit().await?;
             return Ok(entry);
         }
@@ -1020,11 +998,13 @@ async fn finish(
     .await?;
     policy(&mut tx, target, product, StatusCode::SERVICE_UNAVAILABLE).await?;
     let entry = locked_entry(&mut tx, target, product, id).await?;
-    let won = entry.stored_at.is_none() && entry.uploaded_at.is_none();
+    let phase = entry.phase();
+    let won = phase == ArtifactPhase::Reserved;
     let conflict = match product {
         Compiler::Go => (entry.size != expected.size || entry.output != expected.output)
             .then_some("Action already has a different output"),
-        Compiler::Sccache => (entry.uploaded_at.is_none() && entry.size != expected.size)
+        Compiler::Sccache => (!matches!(phase, ArtifactPhase::Published(_))
+            && entry.size != expected.size)
             .then_some("Upload in progress; retry"),
     };
     if !won && let Some(conflict) = conflict {
@@ -1097,10 +1077,12 @@ async fn finish(
     .await?;
     policy(&mut tx, target, product, StatusCode::SERVICE_UNAVAILABLE).await?;
     let entry = locked_entry(&mut tx, target, product, id).await?;
-    if entry.uploaded_at.is_none() {
-        let stored = entry
-            .stored_at
-            .ok_or_else(|| busy("Upload changed; retry"))?;
+    let stored = match entry.phase() {
+        ArtifactPhase::Published(_) => None,
+        ArtifactPhase::Reserved => return Err(busy("Upload changed; retry")),
+        ArtifactPhase::Stored(stored) => Some(stored),
+    };
+    if let Some(stored) = stored {
         match product {
             Compiler::Go => {
                 sqlx::query!(
@@ -1167,17 +1149,21 @@ async fn upload(
         }
         _ => Ok(()),
     };
-    let stored = entry.stored_at.or(entry.uploaded_at);
-    let recovered = if stored.is_none() {
-        match state.storage.head(true, &entry.r2_key).await {
-            Ok(metadata) => Some(metadata.last_modified),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    enum UploadAction {
+        Replay,
+        RecoverLegacy(DateTime<Utc>),
+        UploadAttempt,
+    }
+    let phase = entry.phase();
+    let upload_action = match phase {
+        ArtifactPhase::Stored(_) | ArtifactPhase::Published(_) => UploadAction::Replay,
+        ArtifactPhase::Reserved => match state.storage.head(true, &entry.r2_key).await {
+            Ok(metadata) => UploadAction::RecoverLegacy(metadata.last_modified),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UploadAction::UploadAttempt,
             Err(_) => return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")),
-        }
-    } else {
-        None
+        },
     };
-    let settled = stored.is_some() || recovered.is_some();
+    let settled = !matches!(upload_action, UploadAction::UploadAttempt);
     match product {
         Compiler::Go => {
             if settled && (entry.output.as_deref() != output || entry.size != size as i64) {
@@ -1189,46 +1175,54 @@ async fn upload(
             }
         }
         Compiler::Sccache => {
-            if entry.uploaded_at.is_none() && settled && entry.size != size as i64 {
+            if !matches!(phase, ArtifactPhase::Published(_)) && settled && entry.size != size as i64
+            {
                 return Err(error(StatusCode::CONFLICT, "Upload in progress; retry"));
             }
         }
     }
-    let attempt = if stored.is_some() || recovered.is_some() {
-        checked(&consume_hash(body, size).await.map_err(|_| length())?)?;
-        recovered.map(|stored_at| Transfer {
-            key: entry.r2_key.clone(),
-            stored_at,
-            created: false,
-        })
-    } else {
-        let key = format!(
-            "{}-attempt/{}/{}",
-            product.as_str(),
-            entry.id,
-            uuid::Uuid::now_v7()
-        );
-        // Attempts share a byte reservation, not an output commitment. The
-        // first verified transfer to be adopted fixes the output and size.
-        let digest = match state.storage.write_body(true, &key, body, size).await {
-            Ok(hash) => hash,
-            Err(e) => {
-                return Err(if e.status == StatusCode::BAD_REQUEST {
-                    length()
-                } else {
-                    e
-                });
-            }
-        };
-        if let Err(mismatch) = checked(&digest) {
-            let _ = state.storage.delete(true, &key).await;
-            return Err(mismatch);
+    let attempt = match upload_action {
+        UploadAction::Replay => {
+            checked(&consume_hash(body, size).await.map_err(|_| length())?)?;
+            None
         }
-        Some(Transfer {
-            key,
-            stored_at: Utc::now(),
-            created: true,
-        })
+        UploadAction::RecoverLegacy(stored_at) => {
+            checked(&consume_hash(body, size).await.map_err(|_| length())?)?;
+            Some(Transfer {
+                key: entry.r2_key.clone(),
+                stored_at,
+                created: false,
+            })
+        }
+        UploadAction::UploadAttempt => {
+            let key = format!(
+                "{}-attempt/{}/{}",
+                product.as_str(),
+                entry.id,
+                uuid::Uuid::now_v7()
+            );
+            // Attempts share a byte reservation, not an output commitment. The
+            // first verified transfer to be adopted fixes the output and size.
+            let digest = match state.storage.write_body(true, &key, body, size).await {
+                Ok(hash) => hash,
+                Err(e) => {
+                    return Err(if e.status == StatusCode::BAD_REQUEST {
+                        length()
+                    } else {
+                        e
+                    });
+                }
+            };
+            if let Err(mismatch) = checked(&digest) {
+                let _ = state.storage.delete(true, &key).await;
+                return Err(mismatch);
+            }
+            Some(Transfer {
+                key,
+                stored_at: Utc::now(),
+                created: true,
+            })
+        }
     };
     // Publication is tracked independently of the client connection and drained
     // on shutdown. Cancellation cannot remove a source after SQL adopts it.

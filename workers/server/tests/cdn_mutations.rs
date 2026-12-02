@@ -23,14 +23,8 @@ impl snowstead_server::cdn::PurgeTransport for Refused {
     fn send(
         &self,
         _: Value,
-    ) -> futures_util::future::BoxFuture<'_, Result<snowstead_server::cdn::PurgeResponse, ()>> {
-        Box::pin(async {
-            Ok(snowstead_server::cdn::PurgeResponse {
-                success: false,
-                retryable: false,
-                retry_after: None,
-            })
-        })
+    ) -> futures_util::future::BoxFuture<'_, Result<snowstead_server::cdn::PurgeOutcome, ()>> {
+        Box::pin(async { Ok(snowstead_server::cdn::PurgeOutcome::Refused) })
     }
 }
 

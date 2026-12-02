@@ -370,10 +370,12 @@ async fn finish(
     panic!("session {session} stayed busy");
 }
 
-/// What a cache's totals say, and what its published paths add up to.
+/// What a cache's live totals say (compacted base + uncompacted deltas), and
+/// what its published paths add up to.
 async fn totals(pool: &PgPool, cache: &str) -> ((i64, i64), (i64, i64)) {
     let (count, size, paths, bytes): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT c.path_count,c.size, \
+        "SELECT (c.path_count + COALESCE((SELECT sum(d.path_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint, \
+         (c.size + COALESCE((SELECT sum(d.size_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint, \
          (SELECT count(*) FROM published_paths p WHERE p.cache_id=c.id), \
          (SELECT COALESCE(sum(b.file_size),0)::bigint FROM published_paths p \
           JOIN blob_objects b ON b.id=p.blob_object_id WHERE p.cache_id=c.id) \
@@ -483,6 +485,17 @@ async fn publishers_into_one_cache_all_commit_with_exact_totals(pool: PgPool) {
         );
         drop(app);
         state.finish_background().await;
+        // Background compaction drains deltas back into `caches(path_count, size)`.
+        let compacted: (i64, i64) =
+            sqlx::query_as("SELECT path_count,size FROM caches WHERE name='main'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(compacted, actual);
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM nix_cache_usage_deltas").await,
+            0
+        );
     });
 }
 
@@ -1765,7 +1778,11 @@ async fn mixed_writers_in_one_cache_keep_totals_exact(pool: PgPool) {
             "SELECT count(*) FROM upload_sessions WHERE status NOT IN ('completed','aborted')",
         )
         .await;
-        let usage = count(&pool, "SELECT size::bigint FROM caches").await;
+        let usage = count(
+            &pool,
+            "SELECT (COALESCE((SELECT sum(size) FROM caches),0) + COALESCE((SELECT sum(size_delta) FROM nix_cache_usage_deltas),0))::bigint",
+        )
+        .await;
         eprintln!(
             "mixed writers: uploads {all:#?}, deletions {deletions:?}, {failed} busy eviction passes, {} retried 503s; totals {recorded:?} vs {actual:?}; {open} open sessions; usage {usage}",
             retries.load(Ordering::Relaxed)

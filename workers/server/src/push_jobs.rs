@@ -143,9 +143,9 @@ async fn writer(
 #[derive(FromRow)]
 struct Job {
     id: String,
-    mode: String,
+    mode: crate::lifecycle::DbPushJobMode,
     roots: Json<Vec<String>>,
-    state: String,
+    state: crate::lifecycle::DbPushJobState,
     revision: i32,
     manifest_digest: Option<String>,
     manifest_bytes: i32,
@@ -198,13 +198,10 @@ async fn load(
 }
 
 impl Job {
-    /// The wire form. The columns' CHECK constraints admit only the
-    /// protocol's modes and states.
     fn wire(self) -> Result<PushJob, ApiError> {
-        let invalid = |_| error(500, "Invalid push job state");
         Ok(PushJob {
-            mode: PushJobMode::try_from(self.mode.as_str()).map_err(invalid)?,
-            state: PushJobState::try_from(self.state.as_str()).map_err(invalid)?,
+            mode: self.mode.0,
+            state: self.state.0,
             id: self.id,
             roots: self.roots.0,
             revision: self.revision,
@@ -329,7 +326,7 @@ async fn create(
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(job) = existing {
-            if job.mode != input.mode.as_str() || job.roots.0 != roots.0 {
+            if job.mode.0 != input.mode || job.roots.0 != roots.0 {
                 return Err(error(
                     409,
                     "Idempotency key has different manifest identity",
@@ -397,7 +394,7 @@ async fn chunk(
     let (mut tx, cache_id) = writer(&state, &identity, &name, true).await?;
     let actor = identity.actor();
     let job = load(&mut *tx, cache_id, &actor, &id, true).await?;
-    if job.state == "cancelled" {
+    if job.state.0 == PushJobState::Cancelled {
         return Err(error(409, "Push job is cancelled"));
     }
     let existing: Option<Json<Vec<PathInput>>> = sqlx::query_scalar(
@@ -412,7 +409,7 @@ async fn chunk(
             return Err(error(409, "Chunk index has different content"));
         }
     } else {
-        if job.state != "building" {
+        if job.state.0 != PushJobState::Building {
             return Err(error(409, "Manifest is sealed"));
         }
         if job.manifest_bytes as usize + bytes > state.config.push_jobs.manifest_bytes
@@ -452,10 +449,13 @@ async fn seal(
     let cache_id = cache(&state.pool, &identity, &name, true, false).await?;
     let actor = identity.actor();
     let before = load(&state.pool, cache_id, &actor, &id, false).await?;
-    if before.state == "cancelled" {
+    if before.state.0 == PushJobState::Cancelled {
         return Err(error(409, "Push job is cancelled"));
     }
-    if matches!(before.state.as_str(), "sealed" | "completed") {
+    if matches!(
+        before.state.0,
+        PushJobState::Sealed | PushJobState::Completed
+    ) {
         return Ok(response(StatusCode::OK, before, &state));
     }
     let chunks: Vec<(i32, Json<Vec<PathInput>>)> = sqlx::query_as(
@@ -515,7 +515,7 @@ async fn seal(
                         .or_default()
                         .push(&member.store_path_hash);
                 }
-                None if before.mode == "closure" => {
+                None if before.mode.0 == PushJobMode::Closure => {
                     return Err(error(400, "Manifest reference is missing"));
                 }
                 _ => {}
@@ -545,14 +545,17 @@ async fn seal(
     }
     let members: Vec<_> = members.values().collect();
     let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(&(&before.mode, &before.roots.0, &members)).unwrap(),
+        serde_json::to_vec(&(&before.mode.0, &before.roots.0, &members)).unwrap(),
     ));
     let (mut tx, cache_id) = writer(&state, &identity, &name, true).await?;
     let current = load(&mut *tx, cache_id, &actor, &id, true).await?;
-    if current.state == "cancelled" {
+    if current.state.0 == PushJobState::Cancelled {
         return Err(error(409, "Push job is cancelled"));
     }
-    if matches!(current.state.as_str(), "sealed" | "completed") {
+    if matches!(
+        current.state.0,
+        PushJobState::Sealed | PushJobState::Completed
+    ) {
         tx.commit().await?;
         return Ok(response(StatusCode::OK, current, &state));
     }
@@ -578,7 +581,7 @@ async fn resume(
     };
     let (mut tx, cache_id) = writer(&state, &identity, &name, true).await?;
     let job = load(&mut *tx, cache_id, &token.id, &id, true).await?;
-    if job.state == "completed" {
+    if job.state.0 == PushJobState::Completed {
         tx.commit().await?;
         return progress(
             State(state),
@@ -591,7 +594,7 @@ async fn resume(
         )
         .await;
     }
-    if job.state != "sealed" {
+    if job.state.0 != PushJobState::Sealed {
         return Err(error(409, "Only a sealed job can renew authorization"));
     }
     // Authentication outside this transaction is not a revocation fence.
@@ -848,11 +851,11 @@ async fn complete(
     let (mut tx, cache_id) = writer(&state, &identity, &name, true).await?;
     let actor = identity.actor();
     let job = load(&mut *tx, cache_id, &actor, &id, true).await?;
-    if job.state == "completed" {
+    if job.state.0 == PushJobState::Completed {
         tx.commit().await?;
         return Ok(response(StatusCode::OK, job, &state));
     }
-    if job.state != "sealed" {
+    if job.state.0 != PushJobState::Sealed {
         return Err(error(409, "Only a sealed job can complete"));
     }
     let authorized: bool = sqlx::query_scalar(
@@ -910,7 +913,10 @@ async fn cancel(
     let (mut tx, cache_id) = writer(&state, &identity, &name, false).await?;
     let actor = identity.actor();
     let job = load(&mut *tx, cache_id, &actor, &id, true).await?;
-    if !matches!(job.state.as_str(), "cancelled" | "completed") {
+    if !matches!(
+        job.state.0,
+        PushJobState::Cancelled | PushJobState::Completed
+    ) {
         lock_sessions(&mut tx, std::slice::from_ref(&id)).await?;
         let cancelled: i64 = sqlx::query_scalar(
             "WITH cancelled AS (UPDATE push_jobs SET state='cancelled',grant_generation=grant_generation+1, \

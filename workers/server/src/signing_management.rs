@@ -13,10 +13,7 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use base64::{
-    Engine,
-    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, SecondsFormat, Utc};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -44,20 +41,7 @@ fn internal() -> ApiError {
 }
 
 fn decode(text: &str) -> Result<Zeroizing<Vec<u8>>, ApiError> {
-    let compact = Zeroizing::new(
-        text.bytes()
-            .filter(|b| !b" \t\r\n\x0c".contains(b))
-            .collect::<Vec<_>>(),
-    );
-    GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        GeneralPurposeConfig::new()
-            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
-            .with_decode_allow_trailing_bits(true),
-    )
-    .decode(&*compact)
-    .map(Zeroizing::new)
-    .map_err(|_| internal())
+    crate::signing::decode_key(text).map_err(|_| internal())
 }
 
 fn random(bytes: &mut [u8]) -> Result<(), ApiError> {
@@ -152,15 +136,7 @@ pub async fn new_cache_key(
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn import(config: &Config, cache_id: i32, material: &str) -> Result<NewCacheKey, ApiError> {
     let (name, encoded) = material.split_once(':').ok_or_else(internal)?;
-    if name.is_empty()
-        || name.len() > 200
-        || !name.as_bytes()[0].is_ascii_alphanumeric()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/+-".contains(&b))
-        || encoded.len() != 88
-        || !encoded.ends_with("==")
-    {
+    if !crate::signing::valid_name(name) || encoded.len() != 88 || !encoded.ends_with("==") {
         return Err(internal());
     }
     let secret = Zeroizing::new(STANDARD.decode(encoded).map_err(|_| internal())?);

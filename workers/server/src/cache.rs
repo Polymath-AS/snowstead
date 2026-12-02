@@ -1,11 +1,27 @@
-//! Behaviour every cache protocol shares. Nix, Go, and sccache keep only
-//! their wire grammar; names, callers, and request limits are decided here.
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+//! Behaviour every cache protocol shares. Nix, Go, sccache, and Bazel keep
+//! only their wire grammar; names, callers, preconditions, and request limits
+//! are decided here.
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
-use crate::{AppState, auth, authz::Principal, error::ApiError, protocol_policy::CallerLimit};
+use axum::{
+    body::Body,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+};
+use serde_json::Value;
+use snowstead_cache_types::{Access, Protocol};
+
+use crate::{
+    AppState, auth,
+    authz::{self, Action, Principal, Resource},
+    error::ApiError,
+    protocol_policy::CallerLimit,
+};
 
 pub(crate) const SLUG_MAX: usize = 39;
 pub(crate) const NAME_MAX: usize = 64;
+pub(crate) const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub(crate) const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Organization slugs, cache names, and host labels: lowercase letters,
 /// digits, and inner dashes.
@@ -19,6 +35,31 @@ pub(crate) fn valid_name(name: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Protocols accept only literal paths: `Path` decodes captures, so a
+/// percent-encoded name or digest must not reach the lookup.
+pub(crate) fn literal(pathname: &str, slug: &str, name: &str) -> bool {
+    !pathname.contains('%') && valid_name(slug, SLUG_MAX) && valid_name(name, NAME_MAX)
+}
+
+/// External organization IDs (WorkOS IDs or slugs): 1-128 ASCII alphanumeric,
+/// underscore, or hyphen characters.
+pub(crate) fn valid_org(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+/// Canonical cache path for Nix metadata and CDN keys.
+pub(crate) fn cache_path(slug: &str, name: &str) -> String {
+    if slug == "default" {
+        name.to_owned()
+    } else {
+        format!("{slug}/{name}")
+    }
+}
+
 pub(crate) fn lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
@@ -26,6 +67,40 @@ pub(crate) fn lower_hex(byte: u8) -> bool {
 /// A lowercase SHA-256 digest, as every protocol addresses content.
 pub(crate) fn sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(lower_hex)
+}
+
+/// A 32-character Nix base32 store path hash.
+pub(crate) fn nix32_hash(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| NIX32.contains(&b))
+}
+
+/// Exact integer representable in IEEE-754 double / JavaScript `Number`.
+pub(crate) fn safe_js_int(value: &Value) -> Option<i64> {
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+        .map(|n| n as i64)
+}
+
+/// RFC 9110 ETag list match (`*`, exact tag, or weak `W/` when `weak` is true).
+pub(crate) fn etag_matches(header_value: &str, etag: &str, weak: bool) -> bool {
+    header_value.split(',').any(|tag| {
+        let tag = tag.trim();
+        tag == "*"
+            || if weak {
+                tag.strip_prefix("W/").unwrap_or(tag) == etag
+            } else {
+                tag == etag
+            }
+    })
+}
+
+/// Empty streaming body so Axum does not synthesize `Content-Length: 0` on
+/// responses such as `304 Not Modified` or `HEAD`.
+pub(crate) fn empty_stream_body() -> Body {
+    Body::from_stream(futures_util::stream::empty::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >())
 }
 
 pub(crate) fn not_found() -> ApiError {
@@ -62,6 +137,220 @@ pub(crate) async fn caller(
     Ok(principal)
 }
 
+/// Shared protocol authorization for Go, sccache, and Bazel: public reads pass
+/// anonymously; writes and private reads authenticate, rate-limit, and check
+/// the cache-scoped protocol permission.
+pub(crate) async fn authorize_protocol(
+    state: &AppState,
+    headers: &HeaderMap,
+    protocol: Protocol,
+    cache: &Resource<'_>,
+    is_public: bool,
+    write: bool,
+) -> Result<(), ApiError> {
+    if !write && is_public {
+        return Ok(());
+    }
+    let limit = if write {
+        CallerLimit::Push
+    } else {
+        CallerLimit::Read
+    };
+    let principal = caller(state, headers, limit).await?;
+    authz::authorize(
+        &principal,
+        Action::Use(protocol.permission(Access::of(write))),
+        cache,
+    )?;
+    Ok(())
+}
+
+/// Coalesces concurrent private-transfer bandwidth counts into a single
+/// tracked background flusher per `AppState`, avoiding row-lock convoys on
+/// `bandwidth_daily` when many downloads hit the same cache concurrently.
+#[derive(Default)]
+pub(crate) struct BandwidthMeter {
+    state: Mutex<MeterState>,
+}
+
+#[derive(Default)]
+struct MeterState {
+    pending: BTreeMap<(String, i32, &'static str), i64>,
+    flushing: bool,
+}
+
+impl BandwidthMeter {
+    /// Accumulate `bytes` for `(org, cache_id, product)` and ensure a single
+    /// tracked background flush is running.
+    pub(crate) fn record(
+        &self,
+        state: &AppState,
+        org: &str,
+        cache_id: i32,
+        product: &'static str,
+        bytes: u64,
+    ) {
+        let Ok(delta) = i64::try_from(bytes) else {
+            return;
+        };
+        if delta <= 0 {
+            return;
+        }
+        let start_flusher = self.enqueue(org, cache_id, product, delta);
+        if !start_flusher {
+            return;
+        }
+        let owned = state.clone();
+        state.tasks.spawn(async move {
+            owned.bandwidth.drain_loop(&owned).await;
+        });
+    }
+
+    fn enqueue(&self, org: &str, cache_id: i32, product: &'static str, delta: i64) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (org.to_owned(), cache_id, product);
+        let entry = guard.pending.entry(key).or_insert(0);
+        *entry = entry.saturating_add(delta);
+        if guard.flushing {
+            false
+        } else {
+            guard.flushing = true;
+            true
+        }
+    }
+
+    fn take_batch(&self) -> Option<Vec<(String, i32, &'static str, i64)>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.pending.is_empty() {
+            guard.flushing = false;
+            return None;
+        }
+        let pending = std::mem::take(&mut guard.pending);
+        Some(
+            pending
+                .into_iter()
+                .map(|((org, cache_id, product), bytes)| (org, cache_id, product, bytes))
+                .collect(),
+        )
+    }
+
+    async fn drain_loop(&self, state: &AppState) {
+        while let Some(batch) = self.take_batch() {
+            let mut orgs = Vec::with_capacity(batch.len());
+            let mut caches = Vec::with_capacity(batch.len());
+            let mut products = Vec::with_capacity(batch.len());
+            let mut bytes = Vec::with_capacity(batch.len());
+            for (org, cache_id, product, count) in batch {
+                orgs.push(org);
+                caches.push(cache_id);
+                products.push(product);
+                bytes.push(count);
+            }
+            // Rows are already sorted by (org_id, cache_id, product) from BTreeMap,
+            // so concurrent flushes across replicas lock rows in identical order.
+            if sqlx::query(
+                "INSERT INTO bandwidth_daily (org_id, cache_id, product, day, bytes) \
+                 SELECT org_id, cache_id, product, (NOW() AT TIME ZONE 'UTC')::date, bytes \
+                 FROM UNNEST($1::text[], $2::int4[], $3::text[], $4::bigint[]) \
+                     AS t(org_id, cache_id, product, bytes) \
+                 ON CONFLICT (org_id, cache_id, product, day) \
+                 DO UPDATE SET bytes = bandwidth_daily.bytes + EXCLUDED.bytes",
+            )
+            .bind(&orgs)
+            .bind(&caches)
+            .bind(&products)
+            .bind(&bytes)
+            .execute(&state.pool)
+            .await
+            .is_err()
+            {
+                tracing::warn!("Recording Nix bandwidth failed");
+            }
+        }
+    }
+}
+
+/// Single-flight background compactor that folds `nix_cache_usage_deltas` into
+/// `caches(path_count, size)` after publication commits.
+#[derive(Default)]
+pub(crate) struct TotalsCompactor {
+    state: Mutex<CompactorState>,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactorState {
+    #[default]
+    Idle,
+    Running {
+        again: bool,
+    },
+}
+
+impl TotalsCompactor {
+    /// Request a background compaction pass. Coalesces concurrent wakes into at
+    /// most one running task plus one trailing pass.
+    pub(crate) fn wake(&self, state: &AppState) {
+        if !self.request_run() {
+            return;
+        }
+        let owned = state.clone();
+        state.tasks.spawn(async move {
+            owned.totals.drain_loop(&owned).await;
+        });
+    }
+
+    fn request_run(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            CompactorState::Idle => {
+                *guard = CompactorState::Running { again: false };
+                true
+            }
+            CompactorState::Running { ref mut again } => {
+                *again = true;
+                false
+            }
+        }
+    }
+
+    fn finish_turn(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            CompactorState::Running { again: true } => {
+                *guard = CompactorState::Running { again: false };
+                true
+            }
+            CompactorState::Running { again: false } | CompactorState::Idle => {
+                *guard = CompactorState::Idle;
+                false
+            }
+        }
+    }
+
+    async fn drain_loop(&self, state: &AppState) {
+        loop {
+            if let Err(error) = crate::maintenance::compact_cache_totals(&state.pool).await {
+                tracing::debug!(%error, "Deferred Nix cache totals compaction");
+            }
+            if !self.finish_turn() {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,9 +371,30 @@ mod tests {
         for name in ["", "-a", "a-", "A", "a_b", "abcd"] {
             assert!(!valid_name(name, 3), "{name}");
         }
+        assert!(literal(
+            "/_api/v1/go/acme/main/v1/actions/x",
+            "acme",
+            "main"
+        ));
+        assert!(!literal(
+            "/_api/v1/go/acme/%6dain/v1/actions/x",
+            "acme",
+            "main"
+        ));
+        assert!(valid_org("org_123-abc"));
+        assert!(!valid_org(""));
+        assert!(!valid_org("org/123"));
+        assert_eq!(cache_path("default", "main"), "main");
+        assert_eq!(cache_path("acme", "main"), "acme/main");
         assert!(sha256_hex(&"0f".repeat(32)));
         assert!(!sha256_hex(&"0F".repeat(32)));
         assert!(!sha256_hex(&"0".repeat(63)));
+        assert!(nix32_hash(&"a".repeat(32)));
+        assert!(!nix32_hash(&"e".repeat(32)));
+        assert!(etag_matches("W/\"abc\"", "\"abc\"", true));
+        assert!(!etag_matches("W/\"abc\"", "\"abc\"", false));
+        assert!(etag_matches("\"other\", \"abc\"", "\"abc\"", false));
+        assert!(etag_matches("*", "\"abc\"", false));
         assert_eq!(length(Some("8")), Ok(8));
         for missing in [None, Some(""), Some("+1"), Some("1.0")] {
             assert_eq!(length(missing), Err(StatusCode::LENGTH_REQUIRED));
@@ -92,5 +402,40 @@ mod tests {
         for large in ["9", "18446744073709551616"] {
             assert_eq!(length(Some(large)), Err(StatusCode::PAYLOAD_TOO_LARGE));
         }
+    }
+
+    #[test]
+    fn bandwidth_meter_coalesces_in_sorted_order_and_returns_to_idle() {
+        let meter = BandwidthMeter::default();
+        assert!(meter.enqueue("org_b", 2, "nix", 100));
+        assert!(!meter.enqueue("org_a", 1, "nix", 40));
+        assert!(!meter.enqueue("org_b", 2, "nix", 25));
+
+        let batch = meter.take_batch().expect("first batch");
+        assert_eq!(
+            batch,
+            vec![
+                ("org_a".to_owned(), 1, "nix", 40),
+                ("org_b".to_owned(), 2, "nix", 125),
+            ]
+        );
+        // Second take observes empty map and transitions flushing -> false.
+        assert!(meter.take_batch().is_none());
+        // Next enqueue starts a new flusher.
+        assert!(meter.enqueue("org_a", 1, "nix", 7));
+    }
+
+    #[test]
+    fn totals_compactor_coalesces_concurrent_wakes() {
+        let compactor = TotalsCompactor::default();
+        assert!(compactor.request_run());
+        assert!(!compactor.request_run());
+        assert!(!compactor.request_run());
+        // First turn completes: `again` was set, so one trailing pass runs.
+        assert!(compactor.finish_turn());
+        // Trailing turn completes with no new wakes: transitions back to Idle.
+        assert!(!compactor.finish_turn());
+        // Subsequent wake starts a fresh task.
+        assert!(compactor.request_run());
     }
 }

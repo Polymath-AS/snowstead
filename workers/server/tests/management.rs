@@ -313,6 +313,7 @@ async fn reporting_uses_replica_but_policy_and_mutations_use_primary(pool: PgPoo
         CREATE TABLE replica.bazel_usage (LIKE public.bazel_usage INCLUDING ALL);
         CREATE TABLE replica.cache_protocols (LIKE public.cache_protocols INCLUDING ALL);
         CREATE TABLE replica.published_paths (LIKE public.published_paths INCLUDING ALL);
+        CREATE TABLE replica.nix_cache_usage_deltas (LIKE public.nix_cache_usage_deltas INCLUDING ALL);
         INSERT INTO replica.orgs(id,slug) VALUES ('old_alpha','old-alpha'),('old_beta','old-beta');
         INSERT INTO replica.caches(name,org_id,path_count,size) VALUES ('old','old_alpha',3,17);",
     )

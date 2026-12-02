@@ -107,7 +107,7 @@ struct StatusRow {
     cache_id: i32,
     org: String,
     name: String,
-    status: String,
+    status: crate::lifecycle::UploadStatus,
     store_path_hash: String,
     publication_result: Option<Value>,
     result: Option<Value>,
@@ -172,12 +172,22 @@ async fn status_rows(
             if row.expires {
                 return UploadResult::failed(id, 410, "Upload session expired");
             }
-            if row.status == "aborted" {
-                return UploadResult::failed(id, 409, "Upload session aborted");
-            }
-            if row.status == "completed" {
-                return crate::wire::stored(row.publication_result.clone())
-                    .unwrap_or_else(|| UploadResult::published(id, &row.store_path_hash));
+            match row.status {
+                crate::lifecycle::UploadStatus::Aborted => {
+                    return UploadResult::failed(id, 409, "Upload session aborted");
+                }
+                crate::lifecycle::UploadStatus::Completed => {
+                    return crate::wire::stored(row.publication_result.clone())
+                        .unwrap_or_else(|| UploadResult::published(id, &row.store_path_hash));
+                }
+                crate::lifecycle::UploadStatus::Expired => {
+                    return UploadResult::failed(id, 410, "Upload session expired");
+                }
+                crate::lifecycle::UploadStatus::Streaming
+                | crate::lifecycle::UploadStatus::Finalizing
+                | crate::lifecycle::UploadStatus::LegacyPending
+                | crate::lifecycle::UploadStatus::LegacyUploading
+                | crate::lifecycle::UploadStatus::LegacyCompleting => {}
             }
             if let Some(result) = crate::wire::stored(row.result.clone()) {
                 return result;

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT COALESCE(SUM(n), 0)::bigint AS \"used!\"\n        FROM (\n            SELECT c.size AS n\n            FROM caches c\n            WHERE c.org_id = $1\n            UNION ALL\n            SELECT d.size_delta AS n\n            FROM nix_cache_usage_deltas d\n            JOIN caches c ON c.id = d.cache_id\n            WHERE c.org_id = $1\n            UNION ALL\n            SELECT e.size\n            FROM go_entries e\n            JOIN caches c ON c.id = e.cache_id\n            WHERE c.org_id = $1\n                AND e.generation = c.go_generation\n                AND e.uploaded_at IS NOT NULL\n                AND e.expires_at > NOW()\n            UNION ALL\n            SELECT e.size\n            FROM sccache_entries e\n            JOIN caches c ON c.id = e.cache_id\n            WHERE c.org_id = $1\n                AND e.generation = c.sccache_generation\n                AND e.uploaded_at IS NOT NULL\n                AND e.expires_at > NOW()\n        ) usage\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "used!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ab8b143783f6720fdc1b0fb790172a2f029b171107339f176927dc70fb9b9f98"
+}

@@ -14,7 +14,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{AppState, config::Config, error::ApiError};
+use crate::{AppState, cache, config::Config, error::ApiError};
 
 const PREFIX: &str = "cdn-purges/";
 const MAX_HASHES: usize = 10_000;
@@ -31,19 +31,22 @@ static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::const_new(None);
 
 /// Provider-neutral result of one invalidation request. Provider credentials,
 /// response parsing, and endpoints belong to the embedding application.
-pub struct PurgeResponse {
-    pub success: bool,
-    pub retryable: bool,
-    pub retry_after: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    Succeeded,
+    Retryable { retry_after: Option<String> },
+    Refused,
 }
 
 pub trait PurgeTransport: Send + Sync {
-    fn send(&self, targets: Value) -> BoxFuture<'_, Result<PurgeResponse, ()>>;
+    fn send(&self, targets: Value) -> BoxFuture<'_, Result<PurgeOutcome, ()>>;
 }
 
+/// On-disk JSON shape of a durable purge job (preserved for backward
+/// compatibility with queued jobs).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Job {
+struct RawJob {
     #[serde(default)]
     cache_path: String,
     #[serde(default)]
@@ -55,6 +58,72 @@ struct Job {
     whole_cache: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<Vec<String>>,
+}
+
+/// Validated target of a durable purge job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PurgeTarget {
+    WholeCache {
+        cache_path: String,
+    },
+    Narinfos {
+        cache_path: String,
+        hashes: Vec<String>,
+    },
+    Files(Vec<String>),
+}
+
+impl RawJob {
+    fn into_job(self) -> Result<Job, ApiError> {
+        let mut valid = match &self.files {
+            Some(files) if !self.whole_cache && self.hashes.is_empty() => files_job(files)?,
+            Some(_) => return Err(invalid_job()),
+            None => job(
+                &self.cache_path,
+                if self.whole_cache {
+                    None
+                } else {
+                    Some(&self.hashes)
+                },
+            )?,
+        };
+        valid.retry_at = self.retry_at;
+        Ok(valid)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Job {
+    target: PurgeTarget,
+    retry_at: Option<u64>,
+}
+
+impl Job {
+    fn to_raw(&self) -> RawJob {
+        match &self.target {
+            PurgeTarget::WholeCache { cache_path } => RawJob {
+                cache_path: cache_path.clone(),
+                hashes: Vec::new(),
+                retry_at: self.retry_at,
+                whole_cache: true,
+                files: None,
+            },
+            PurgeTarget::Narinfos { cache_path, hashes } => RawJob {
+                cache_path: cache_path.clone(),
+                hashes: hashes.clone(),
+                retry_at: self.retry_at,
+                whole_cache: false,
+                files: None,
+            },
+            PurgeTarget::Files(files) => RawJob {
+                cache_path: String::new(),
+                hashes: Vec::new(),
+                retry_at: self.retry_at,
+                whole_cache: false,
+                files: Some(files.clone()),
+            },
+        }
+    }
 }
 
 pub fn validate_config(config: &Config) -> anyhow::Result<()> {
@@ -140,11 +209,7 @@ fn job(path: &str, hashes: Option<&[String]>) -> Result<Job, ApiError> {
             return Err(invalid_job());
         }
         for hash in hashes {
-            if hash.len() != 32
-                || !hash
-                    .bytes()
-                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
-            {
+            if !cache::nix32_hash(hash) {
                 return Err(invalid_job());
             }
             if seen.insert(hash) {
@@ -152,12 +217,19 @@ fn job(path: &str, hashes: Option<&[String]>) -> Result<Job, ApiError> {
             }
         }
     }
+    let target = if hashes.is_none() {
+        PurgeTarget::WholeCache {
+            cache_path: path.to_owned(),
+        }
+    } else {
+        PurgeTarget::Narinfos {
+            cache_path: path.to_owned(),
+            hashes: unique,
+        }
+    };
     Ok(Job {
-        cache_path: path.to_owned(),
-        hashes: unique,
+        target,
         retry_at: None,
-        whole_cache: hashes.is_none(),
-        files: None,
     })
 }
 
@@ -183,11 +255,8 @@ fn files_job(keys: &[String]) -> Result<Job, ApiError> {
         }
     }
     Ok(Job {
-        cache_path: String::new(),
-        hashes: Vec::new(),
+        target: PurgeTarget::Files(files),
         retry_at: None,
-        whole_cache: false,
-        files: Some(files),
     })
 }
 
@@ -286,11 +355,11 @@ async fn retry_with(state: &AppState, transport: &dyn PurgeTransport) -> Result<
                     continue;
                 }
             };
-            let cost = valid
-                .files
-                .as_ref()
-                .map_or(valid.hashes.len(), Vec::len)
-                .max(1);
+            let cost = match &valid.target {
+                PurgeTarget::WholeCache { .. } => 1,
+                PurgeTarget::Narinfos { hashes, .. } => hashes.len().max(1),
+                PurgeTarget::Files(files) => files.len().max(1),
+            };
             if cost > budget {
                 break 'sweep;
             }
@@ -339,29 +408,16 @@ async fn pending(state: &AppState, key: &str) -> Result<Option<Job>, ApiError> {
     if bytes.len() as u64 > MAX_JOB_BYTES {
         return Err(storage_error());
     }
-    let pending: Job = serde_json::from_slice(&bytes).map_err(|_| storage_error())?;
+    let pending: RawJob = serde_json::from_slice(&bytes).map_err(|_| storage_error())?;
     if pending.retry_at.is_some_and(|at| at > now()) {
         return Ok(None);
     }
-    let mut valid = match &pending.files {
-        Some(files) if !pending.whole_cache && pending.hashes.is_empty() => files_job(files)?,
-        Some(_) => return Err(invalid_job()),
-        None => job(
-            &pending.cache_path,
-            if pending.whole_cache {
-                None
-            } else {
-                Some(&pending.hashes)
-            },
-        )?,
-    };
-    valid.retry_at = pending.retry_at;
-    Ok(Some(valid))
+    Ok(Some(pending.into_job()?))
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 async fn save(state: &AppState, key: &str, job: &Job) -> Result<(), ApiError> {
-    let bytes = serde_json::to_vec(job).map_err(|_| storage_error())?;
+    let bytes = serde_json::to_vec(&job.to_raw()).map_err(|_| storage_error())?;
     state
         .storage
         .put(true, key, &bytes)
@@ -421,33 +477,44 @@ async fn execute(
     transport: &dyn PurgeTransport,
 ) -> Result<(), Failure> {
     let base = origin(&state.config.public_cache_origin).map_err(|_| Failure { retry_at: None })?;
-    if job.whole_cache {
-        let host = base
-            .as_str()
-            .split_once("://")
-            .expect("validated origin")
-            .1
-            .trim_end_matches('/');
-        request(
-            transport,
-            &json!({"prefixes": [format!("{host}/{}/", job.cache_path)]}),
-        )
-        .await
-    } else {
-        let keys = job.files.clone().unwrap_or_else(|| {
-            job.hashes
-                .iter()
-                .map(|hash| format!("{}/{}.narinfo", job.cache_path, hash))
-                .collect()
-        });
-        for keys in keys.chunks(100) {
-            let files: Vec<_> = keys
-                .iter()
-                .map(|key| format!("{}{key}", base.as_str()))
-                .collect();
-            request(transport, &json!({"files": files})).await?;
+    match &job.target {
+        PurgeTarget::WholeCache { cache_path } => {
+            let host = base
+                .as_str()
+                .split_once("://")
+                .expect("validated origin")
+                .1
+                .trim_end_matches('/');
+            request(
+                transport,
+                &json!({"prefixes": [format!("{host}/{cache_path}/")]}),
+            )
+            .await
         }
-        Ok(())
+        PurgeTarget::Narinfos { cache_path, hashes } => {
+            let keys: Vec<String> = hashes
+                .iter()
+                .map(|hash| format!("{cache_path}/{hash}.narinfo"))
+                .collect();
+            for keys in keys.chunks(100) {
+                let files: Vec<_> = keys
+                    .iter()
+                    .map(|key| format!("{}{key}", base.as_str()))
+                    .collect();
+                request(transport, &json!({"files": files})).await?;
+            }
+            Ok(())
+        }
+        PurgeTarget::Files(keys) => {
+            for keys in keys.chunks(100) {
+                let files: Vec<_> = keys
+                    .iter()
+                    .map(|key| format!("{}{key}", base.as_str()))
+                    .collect();
+                request(transport, &json!({"files": files})).await?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -474,15 +541,15 @@ async fn request(transport: &dyn PurgeTransport, body: &Value) -> Result<(), Fai
             tokio::time::timeout(Duration::from_secs(5), transport.send(body.clone())).await;
         let fallback = 1000 * (attempt + 1);
         let (retryable, delay) = match result {
-            Ok(Ok(response)) if response.success => return Ok(()),
-            Ok(Ok(response)) => (
-                response.retryable,
-                response
-                    .retry_after
+            Ok(Ok(PurgeOutcome::Succeeded)) => return Ok(()),
+            Ok(Ok(PurgeOutcome::Retryable { retry_after })) => (
+                true,
+                retry_after
                     .as_deref()
                     .and_then(retry_delay)
                     .unwrap_or(fallback),
             ),
+            Ok(Ok(PurgeOutcome::Refused)) => (false, fallback),
             _ => (true, fallback),
         };
         let failure = Failure {
@@ -527,7 +594,7 @@ mod tests {
 
     // A loopback-only test transport. Production core has no HTTP provider.
     impl PurgeTransport for String {
-        fn send(&self, targets: Value) -> BoxFuture<'_, Result<PurgeResponse, ()>> {
+        fn send(&self, targets: Value) -> BoxFuture<'_, Result<PurgeOutcome, ()>> {
             Box::pin(async move {
                 let response = reqwest::Client::new()
                     .post(self)
@@ -543,11 +610,13 @@ mod tests {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
                 let body: Value = response.json().await.map_err(|_| ())?;
-                Ok(PurgeResponse {
-                    success: status.is_success() && body["success"] == true,
-                    retryable: status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
-                    retry_after,
-                })
+                if status.is_success() && body["success"] == true {
+                    Ok(PurgeOutcome::Succeeded)
+                } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                    Ok(PurgeOutcome::Retryable { retry_after })
+                } else {
+                    Ok(PurgeOutcome::Refused)
+                }
             })
         }
     }
@@ -676,7 +745,8 @@ mod tests {
             .read_to_end(&mut bytes)
             .await
             .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        let raw: RawJob = serde_json::from_slice(&bytes).unwrap();
+        raw.into_job().unwrap()
     }
 
     #[test]
@@ -765,8 +835,11 @@ mod tests {
         let mut hashes: Vec<_> = (0..205).map(hash).collect();
         hashes.push(hash(0));
         let pending = job("org/cache", Some(&hashes)).unwrap();
-        assert_eq!(pending.hashes.len(), 205);
-        let serialized = serde_json::to_value(&pending).unwrap();
+        assert!(matches!(
+            &pending.target,
+            PurgeTarget::Narinfos { hashes, .. } if hashes.len() == 205
+        ));
+        let serialized = serde_json::to_value(pending.to_raw()).unwrap();
         assert_eq!(
             serialized,
             json!({"cachePath": "org/cache", "hashes": &hashes[..205]})

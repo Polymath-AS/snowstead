@@ -6,12 +6,15 @@ use std::{
 use axum::body::Body;
 use futures_util::{Stream, StreamExt, stream};
 use prost::Message;
-use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 use tonic::{Request, Response, Status};
 
-use super::{MAX_METADATA, blob, complete, failure, open, proto, store::Store, valid_digest};
-use crate::{AppState, cache_host::OrganizationHost, error::ApiError};
+use super::{
+    ActionRead, ActionWrite, MAX_METADATA, blob, failure, open, proto, read_action_result,
+    store::{Kind, Store},
+    valid_digest, write_action_result,
+};
+use crate::{AppState, cache, cache_host::OrganizationHost, error::ApiError};
 use proto::build::bazel::{remote::execution::v2::*, semver::SemVer};
 use proto::google::bytestream::{self as bs, byte_stream_server::ByteStream};
 
@@ -142,24 +145,20 @@ impl action_cache_server::ActionCache for Cache {
         let request = request.into_inner();
         algorithm(request.digest_function)?;
         let digest = digest(request.action_digest)?;
-        let mut object = store
-            .read("ac", &digest.hash)
+        match read_action_result(&store, &digest.hash)
             .await
-            .map_err(io)?
-            .ok_or_else(|| Status::not_found("Action result not found"))?;
-        if object.metadata.size > MAX_METADATA as u64 {
-            return Err(Status::not_found("Action result exceeds metadata limit"));
+            .map_err(status)?
+        {
+            ActionRead::Found { result, .. } => {
+                // Inlining is a client preference, not a requirement. Blob digests remain
+                // available through CAS and ByteStream without expanding this response.
+                Ok(Response::new(*result))
+            }
+            ActionRead::Missing => Err(Status::not_found("Action result not found")),
+            ActionRead::TooLarge => Err(Status::not_found("Action result exceeds metadata limit")),
+            ActionRead::InvalidEncoding => Err(Status::data_loss("Invalid action result")),
+            ActionRead::Incomplete => Err(Status::not_found("Action outputs were evicted")),
         }
-        let mut bytes = Vec::new();
-        object.reader.read_to_end(&mut bytes).await.map_err(io)?;
-        let result = ActionResult::decode(bytes.as_slice())
-            .map_err(|_| Status::data_loss("Invalid action result"))?;
-        if !complete(&store, &result).await.map_err(status)? {
-            return Err(Status::not_found("Action outputs were evicted"));
-        }
-        // Inlining is a client preference, not a requirement. Blob digests remain
-        // available through CAS and ByteStream without expanding this response.
-        Ok(Response::new(result))
     }
 
     async fn update_action_result(
@@ -175,20 +174,19 @@ impl action_cache_server::ActionCache for Cache {
         let result = request
             .action_result
             .ok_or_else(|| Status::invalid_argument("Action result required"))?;
-        if !complete(&store, &result).await.map_err(status)? {
-            return Err(Status::failed_precondition("Action outputs are missing"));
-        }
         let bytes = result.encode_to_vec();
-        if bytes.len() > MAX_METADATA {
-            return Err(Status::resource_exhausted(
-                "Action result exceeds metadata limit",
-            ));
-        }
-        store
-            .write("ac", &digest.hash, bytes.len() as u64, Body::from(bytes))
+        match write_action_result(&store, &digest.hash, bytes, &result)
             .await
-            .map_err(io)?;
-        Ok(Response::new(result))
+            .map_err(status)?
+        {
+            ActionWrite::Stored => Ok(Response::new(result)),
+            ActionWrite::TooLarge => Err(Status::resource_exhausted(
+                "Action result exceeds metadata limit",
+            )),
+            ActionWrite::Incomplete => {
+                Err(Status::failed_precondition("Action outputs are missing"))
+            }
+        }
     }
 }
 
@@ -216,7 +214,7 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
             let store = store.clone();
             async move {
                 let absent = store
-                    .stat("cas", &value.hash)
+                    .stat_kind(Kind::Cas, &value.hash)
                     .await
                     .map_err(io)?
                     .is_none_or(|object| object.size != value.size_bytes as u64);
@@ -257,8 +255,8 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
                         return Err(Status::invalid_argument("Invalid uncompressed blob"));
                     }
                     store
-                        .write(
-                            "cas",
+                        .write_kind(
+                            Kind::Cas,
                             &digest.hash,
                             digest.size_bytes as u64,
                             Body::from(item.data),
@@ -443,39 +441,52 @@ pub(super) fn router(state: AppState) -> axum::Router<AppState> {
         )
 }
 
-/// Parses a ByteStream resource name. On an organization host the name has
-/// no owner segment, so `depth` is the number of instance segments before the
-/// protocol path: two (`<slug>/<cache>`) on the shared host, one (`<cache>`)
-/// on an organization host.
-fn resource(name: &str, write: bool, org_host: bool) -> Result<(String, Digest), Status> {
-    let parts: Vec<_> = name.split('/').collect();
-    let depth = if org_host { 1 } else { 2 };
-    let (hash, size) = if write
-        && parts.len() >= depth + 5
-        && parts[depth] == "uploads"
-        && parts[depth + 2] == "blobs"
-        && !parts[depth + 1].is_empty()
-        && parts[depth + 1].len() <= 128
-        && parts[depth + 1]
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
-        (parts[depth + 3], parts[depth + 4])
-    } else if !write && parts.len() == depth + 3 && parts[depth] == "blobs" {
-        (parts[depth + 1], parts[depth + 2])
-    } else {
-        return Err(Status::invalid_argument("Invalid ByteStream resource name"));
-    };
+struct ByteStreamResource {
+    instance: String,
+    digest: Digest,
+}
+
+fn parse_size_digest(hash: &str, size: &str) -> Result<Digest, Status> {
     if size.is_empty() || !size.bytes().all(|c| c.is_ascii_digit()) {
         return Err(Status::invalid_argument("Invalid blob size"));
     }
-    let digest = digest(Some(Digest {
+    digest(Some(Digest {
         hash: hash.to_owned(),
         size_bytes: size
             .parse()
             .map_err(|_| Status::invalid_argument("Invalid blob size"))?,
-    }))?;
-    Ok((parts[..depth].join("/"), digest))
+    }))
+}
+
+/// Parses a ByteStream read resource: `[<slug>/]<cache>/blobs/<hash>/<size>`.
+fn parse_read_resource(name: &str, org_host: bool) -> Result<ByteStreamResource, Status> {
+    let parts: Vec<_> = name.split('/').collect();
+    let depth = if org_host { 1 } else { 2 };
+    if parts.len() != depth + 3 || parts[depth] != "blobs" {
+        return Err(Status::invalid_argument("Invalid ByteStream resource name"));
+    }
+    Ok(ByteStreamResource {
+        instance: parts[..depth].join("/"),
+        digest: parse_size_digest(parts[depth + 1], parts[depth + 2])?,
+    })
+}
+
+/// Parses a ByteStream write/status resource:
+/// `[<slug>/]<cache>/uploads/<id>/blobs/<hash>/<size>[/<extra>...]`.
+fn parse_write_resource(name: &str, org_host: bool) -> Result<ByteStreamResource, Status> {
+    let parts: Vec<_> = name.split('/').collect();
+    let depth = if org_host { 1 } else { 2 };
+    if parts.len() < depth + 5
+        || parts[depth] != "uploads"
+        || parts[depth + 2] != "blobs"
+        || !cache::valid_org(parts[depth + 1])
+    {
+        return Err(Status::invalid_argument("Invalid ByteStream resource name"));
+    }
+    Ok(ByteStreamResource {
+        instance: parts[..depth].join("/"),
+        digest: parse_size_digest(parts[depth + 3], parts[depth + 4])?,
+    })
 }
 
 #[tonic::async_trait]
@@ -485,9 +496,8 @@ impl ByteStream for Cache {
         &self,
         request: Request<bs::ReadRequest>,
     ) -> Result<Response<Self::ReadStream>, Status> {
-        let (instance, digest) = resource(
+        let ByteStreamResource { instance, digest } = parse_read_resource(
             &request.get_ref().resource_name,
-            false,
             organization(&request).is_some(),
         )?;
         let store = self.store(&request, &instance, false).await?;
@@ -499,7 +509,7 @@ impl ByteStream for Cache {
             return Err(Status::out_of_range("Read offset exceeds blob size"));
         }
         let object = store
-            .read("cas", &digest.hash)
+            .read_kind(Kind::Cas, &digest.hash)
             .await
             .map_err(io)?
             .ok_or_else(|| Status::not_found("Blob not found"))?;
@@ -540,7 +550,7 @@ impl ByteStream for Cache {
                 as Box<dyn tokio::io::AsyncRead + Unpin + Send>
         };
         Ok(Response::new(Box::pin(
-            ReaderStream::with_capacity(reader, 256 * 1024).map(|value| {
+            ReaderStream::with_capacity(reader, cache::STREAM_CHUNK_BYTES).map(|value| {
                 value
                     .map(|data| bs::ReadResponse {
                         data: data.to_vec(),
@@ -569,7 +579,8 @@ impl ByteStream for Cache {
                 .map_err(|_| Status::deadline_exceeded("Upload made no byte progress"))??
                 .ok_or_else(|| Status::invalid_argument("Write request required"))?;
             let name = first.resource_name.clone();
-            let (instance, digest) = resource(&name, true, owner.is_some())?;
+            let ByteStreamResource { instance, digest } =
+                parse_write_resource(&name, owner.is_some())?;
             let (store, _) = open(&self.0, owner.as_deref(), &instance, &headers, true)
                 .await
                 .map_err(status)?;
@@ -793,9 +804,8 @@ impl ByteStream for Cache {
         &self,
         request: Request<bs::QueryWriteStatusRequest>,
     ) -> Result<Response<bs::QueryWriteStatusResponse>, Status> {
-        let (instance, digest) = resource(
+        let ByteStreamResource { instance, digest } = parse_write_resource(
             &request.get_ref().resource_name,
-            true,
             organization(&request).is_some(),
         )?;
         let store = self.store(&request, &instance, true).await?;
@@ -822,7 +832,7 @@ impl ByteStream for Cache {
 
 #[cfg(test)]
 mod tests {
-    use super::resource;
+    use super::{parse_read_resource, parse_write_resource};
 
     fn hash() -> String {
         "ab".repeat(32)
@@ -832,35 +842,29 @@ mod tests {
     fn resource_names_follow_the_host() {
         let h = hash();
         // Shared host: the instance is `<slug>/<cache>`.
-        let (instance, digest) =
-            resource(&format!("alpha/private/blobs/{h}/3"), false, false).expect("shared read");
-        assert_eq!(instance, "alpha/private");
-        assert_eq!((digest.hash.as_str(), digest.size_bytes), (h.as_str(), 3));
-        let (instance, _) = resource(
-            &format!("alpha/private/uploads/u-1/blobs/{h}/3"),
-            true,
-            false,
-        )
-        .expect("shared write");
-        assert_eq!(instance, "alpha/private");
+        let read =
+            parse_read_resource(&format!("alpha/private/blobs/{h}/3"), false).expect("shared read");
+        assert_eq!(read.instance, "alpha/private");
+        assert_eq!(
+            (read.digest.hash.as_str(), read.digest.size_bytes),
+            (h.as_str(), 3)
+        );
+        let write = parse_write_resource(&format!("alpha/private/uploads/u-1/blobs/{h}/3"), false)
+            .expect("shared write");
+        assert_eq!(write.instance, "alpha/private");
         // The organization host's name has no owner, so the shared shape is refused.
-        assert!(resource(&format!("alpha/private/blobs/{h}/3"), false, true).is_err());
+        assert!(parse_read_resource(&format!("alpha/private/blobs/{h}/3"), true).is_err());
         assert!(
-            resource(
-                &format!("alpha/private/uploads/u-1/blobs/{h}/3"),
-                true,
-                true
-            )
-            .is_err()
+            parse_write_resource(&format!("alpha/private/uploads/u-1/blobs/{h}/3"), true).is_err()
         );
 
         // Organization host: the instance is `<cache>`.
-        let (instance, _) =
-            resource(&format!("private/blobs/{h}/3"), false, true).expect("organization read");
-        assert_eq!(instance, "private");
-        let (instance, digest) = resource(&format!("private/uploads/u-1/blobs/{h}/3"), true, true)
+        let read =
+            parse_read_resource(&format!("private/blobs/{h}/3"), true).expect("organization read");
+        assert_eq!(read.instance, "private");
+        let write = parse_write_resource(&format!("private/uploads/u-1/blobs/{h}/3"), true)
             .expect("organization write");
-        assert_eq!(instance, "private");
-        assert_eq!(digest.size_bytes, 3);
+        assert_eq!(write.instance, "private");
+        assert_eq!(write.digest.size_bytes, 3);
     }
 }

@@ -1869,10 +1869,14 @@ async fn manifest_worker_publishes_over_quota_and_eviction_spares_job_members(po
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
     let used = || async {
-        sqlx::query_scalar::<_, i64>("SELECT sum(size)::bigint FROM caches WHERE org_id='default'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (COALESCE((SELECT sum(size) FROM caches WHERE org_id='default'),0) \
+             + COALESCE((SELECT sum(d.size_delta) FROM nix_cache_usage_deltas d \
+               JOIN caches c ON c.id=d.cache_id WHERE c.org_id='default'),0))::bigint",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
     };
     let total: i64 = bytes.iter().map(|b| b.len() as i64).sum();
     // The org is over its limit, and stays there: a sealed job protects its
@@ -2176,11 +2180,14 @@ async fn check_manifest_worker_dependencies(pool: PgPool, blocked: usize) {
             assert_eq!(download, bytes[i]);
         }
     }
-    let (count, size): (i64, i64) =
-        sqlx::query_as("SELECT path_count,size FROM caches WHERE name='manifest'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (count, size): (i64, i64) = sqlx::query_as(
+        "SELECT (c.path_count + COALESCE((SELECT sum(d.path_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint, \
+         (c.size + COALESCE((SELECT sum(d.size_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint \
+         FROM caches c WHERE c.name='manifest'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(count, 3);
     assert_eq!(size, bytes[..3].iter().map(|b| b.len() as i64).sum::<i64>());
 }
@@ -2513,11 +2520,14 @@ async fn manifest_stale_worker_cannot_publish_or_release_a_replacement(pool: PgP
                 serde_json::from_slice::<Value>(&result).unwrap()["published"],
                 true
             );
-            let totals: (i64, i64) =
-                sqlx::query_as("SELECT path_count,size FROM caches WHERE name='manifest'")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
+            let totals: (i64, i64) = sqlx::query_as(
+                "SELECT (c.path_count + COALESCE((SELECT sum(d.path_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint, \
+                 (c.size + COALESCE((SELECT sum(d.size_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint \
+                 FROM caches c WHERE c.name='manifest'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
             old_release.send(()).unwrap();
             old_stop.send(()).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), old_server)
@@ -2527,7 +2537,9 @@ async fn manifest_stale_worker_cannot_publish_or_release_a_replacement(pool: PgP
                 .unwrap();
             assert_eq!(
                 sqlx::query_as::<_, (i64, i64)>(
-                    "SELECT path_count,size FROM caches WHERE name='manifest'"
+                    "SELECT (c.path_count + COALESCE((SELECT sum(d.path_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint, \
+                     (c.size + COALESCE((SELECT sum(d.size_delta) FROM nix_cache_usage_deltas d WHERE d.cache_id=c.id),0))::bigint \
+                     FROM caches c WHERE c.name='manifest'"
                 )
                 .fetch_one(&pool)
                 .await
@@ -5290,11 +5302,13 @@ async fn independent_publishers_reuse_candidates_after_rollback_and_publish_over
         .0,
         StatusCode::OK
     );
-    let retained: (i64, i64) =
-        sqlx::query_as("SELECT sum(path_count)::bigint,sum(size)::bigint FROM caches")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let retained: (i64, i64) = sqlx::query_as(
+        "SELECT (COALESCE((SELECT sum(path_count) FROM caches),0) + COALESCE((SELECT sum(path_delta) FROM nix_cache_usage_deltas),0))::bigint, \
+         (COALESCE((SELECT sum(size) FROM caches),0) + COALESCE((SELECT sum(size_delta) FROM nix_cache_usage_deltas),0))::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(retained, (1, files[0].len() as i64));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM nar_installations WHERE phase='ready'")
@@ -5363,11 +5377,13 @@ async fn independent_publishers_reuse_candidates_after_rollback_and_publish_over
         );
         assert_eq!(bytes, files[index]);
     }
-    let retained: (i64, i64) =
-        sqlx::query_as("SELECT sum(path_count)::bigint,sum(size)::bigint FROM caches")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let retained: (i64, i64) = sqlx::query_as(
+        "SELECT (COALESCE((SELECT sum(path_count) FROM caches),0) + COALESCE((SELECT sum(path_delta) FROM nix_cache_usage_deltas),0))::bigint, \
+         (COALESCE((SELECT sum(size) FROM caches),0) + COALESCE((SELECT sum(size_delta) FROM nix_cache_usage_deltas),0))::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(retained, (2, total));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM nar_installations")
@@ -5391,11 +5407,13 @@ async fn independent_publishers_reuse_candidates_after_rollback_and_publish_over
             .unwrap(),
         files[1].len() as u64
     );
-    let retained: (i64, i64) =
-        sqlx::query_as("SELECT sum(path_count)::bigint,sum(size)::bigint FROM caches")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let retained: (i64, i64) = sqlx::query_as(
+        "SELECT (COALESCE((SELECT sum(path_count) FROM caches),0) + COALESCE((SELECT sum(path_delta) FROM nix_cache_usage_deltas),0))::bigint, \
+         (COALESCE((SELECT sum(size) FROM caches),0) + COALESCE((SELECT sum(size_delta) FROM nix_cache_usage_deltas),0))::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(retained, (1, files[0].len() as i64));
     evictor.finish_background().await;
     for independent in pools {

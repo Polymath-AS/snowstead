@@ -27,7 +27,7 @@ type ActionPath = Result<Path<(String, String, String)>, PathRejection>;
 /// The wire grammar: literal names and a SHA-256 action.
 fn parse(path: ActionPath, pathname: &str) -> Result<(String, String, String), ApiError> {
     let Path((slug, name, action)) = path.map_err(|_| cache::not_found())?;
-    if !artifacts::literal(pathname, &slug, &name) || !cache::sha256_hex(&action) {
+    if !cache::literal(pathname, &slug, &name) || !cache::sha256_hex(&action) {
         return Err(cache::not_found());
     }
     Ok((slug, name, action))

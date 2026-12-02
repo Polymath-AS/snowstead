@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT o.id\n        FROM orgs o\n        WHERE o.storage_limit IS NOT NULL\n            AND ($1::text IS NULL OR o.id = $1)\n            AND o.storage_limit < (\n                SELECT COALESCE(SUM(n), 0)\n                FROM (\n                    SELECT c.size AS n\n                    FROM caches c\n                    WHERE c.org_id = o.id\n                    UNION ALL\n                    SELECT d.size_delta AS n\n                    FROM nix_cache_usage_deltas d\n                    JOIN caches c ON c.id = d.cache_id\n                    WHERE c.org_id = o.id\n                    UNION ALL\n                    SELECT e.size\n                    FROM go_entries e\n                    JOIN caches c ON c.id = e.cache_id\n                    WHERE c.org_id = o.id\n                        AND e.generation = c.go_generation\n                        AND e.uploaded_at IS NOT NULL\n                        AND e.expires_at > NOW()\n                    UNION ALL\n                    SELECT e.size\n                    FROM sccache_entries e\n                    JOIN caches c ON c.id = e.cache_id\n                    WHERE c.org_id = o.id\n                        AND e.generation = c.sccache_generation\n                        AND e.uploaded_at IS NOT NULL\n                        AND e.expires_at > NOW()\n                ) usage\n            )\n        ORDER BY o.id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "orgs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "289b3c37dade7a8b9f7b5eab858b829c0879a9c23d12b0846803a8c18e44602f"
+}

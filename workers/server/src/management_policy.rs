@@ -279,12 +279,6 @@ async fn purge_cache(
         return Err(bad("no CDN is configured to purge"));
     }
     let input = body(request).await?;
-    let FencedCache {
-        tx,
-        public,
-        metadata,
-        ..
-    } = load_cache(&state, org, &path.cache, false).await?;
     strict(&input, &["storePathHashes"])?;
     let hashes = input
         .get("storePathHashes")
@@ -306,6 +300,14 @@ async fn purge_cache(
             Ok::<_, ApiError>(hashes)
         })
         .transpose()?;
+    // CDN purging writes nothing in SQL; read from a lock-free snapshot so
+    // manual purges never block concurrent uploads or publications.
+    let FencedCache {
+        tx,
+        public,
+        metadata,
+        ..
+    } = load_cache(&state, org, &path.cache, true).await?;
     if !public {
         return Err(bad("private caches are not on the CDN"));
     }
@@ -586,6 +588,7 @@ async fn remove_paths(
     let FencedCache { mut tx, id, .. } = load_cache(&state, org, &path.cache, false).await?;
     let response = delete_paths(&mut tx, id, input).await?;
     tx.commit().await?;
+    state.totals.wake(&state);
     Ok(response)
 }
 
@@ -768,6 +771,9 @@ async fn withdraw_cache(
         ok(json!({"evicted":true,"name":name,"removed":removed,"pinsDeleted":pins}))
     };
     tx.commit().await?;
+    if !delete {
+        state.totals.wake(&state);
+    }
     if delete && public {
         for path in &metadata.paths {
             crate::cdn::schedule_cache(&state, path).await?;
@@ -1472,6 +1478,11 @@ async fn eviction(
             FROM (
                 SELECT c.size AS n
                 FROM caches c
+                WHERE c.org_id = $1
+                UNION ALL
+                SELECT d.size_delta AS n
+                FROM nix_cache_usage_deltas d
+                JOIN caches c ON c.id = d.cache_id
                 WHERE c.org_id = $1
                 UNION ALL
                 SELECT e.size

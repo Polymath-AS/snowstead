@@ -93,6 +93,11 @@ async fn over_limit(pool: &sqlx::PgPool, org: Option<&str>) -> Result<Vec<String
                     FROM caches c
                     WHERE c.org_id = o.id
                     UNION ALL
+                    SELECT d.size_delta AS n
+                    FROM nix_cache_usage_deltas d
+                    JOIN caches c ON c.id = d.cache_id
+                    WHERE c.org_id = o.id
+                    UNION ALL
                     SELECT e.size
                     FROM go_entries e
                     JOIN caches c ON c.id = e.cache_id
@@ -126,6 +131,11 @@ async fn usage(tx: &mut PgConnection, org: &str) -> Result<i64, sqlx::Error> {
         FROM (
             SELECT c.size AS n
             FROM caches c
+            WHERE c.org_id = $1
+            UNION ALL
+            SELECT d.size_delta AS n
+            FROM nix_cache_usage_deltas d
+            JOIN caches c ON c.id = d.cache_id
             WHERE c.org_id = $1
             UNION ALL
             SELECT e.size
@@ -547,12 +557,13 @@ async fn pass(state: &AppState, org: &str) -> Result<Pass, ApiError> {
     let ids: Vec<i64> = victims.iter().filter_map(|v| v.entry.nix_id()).collect();
     if !ids.is_empty() {
         // Deleting a path aborts its unfinished sessions, in a trigger. Take
-        // those rows here, in ID order, as every other bulk abort does. None
-        // of them is active: a path with an upload in flight is no victim.
+        // idle unfinished rows here, in ID order, skipping any session held by
+        // a concurrent publisher (whose path is excluded by the DELETE predicate
+        // below so the trigger never fires on it).
         sqlx::query(
             "SELECT FROM upload_sessions u WHERE u.status<>'completed' AND EXISTS ( \
              SELECT 1 FROM published_paths e WHERE e.id=ANY($1) AND e.cache_id=u.cache_id \
-             AND e.store_path_hash=u.store_path_hash) ORDER BY u.id FOR NO KEY UPDATE OF u",
+             AND e.store_path_hash=u.store_path_hash) ORDER BY u.id FOR NO KEY UPDATE OF u SKIP LOCKED",
         )
         .bind(&ids)
         .execute(&mut *tx)
@@ -615,6 +626,7 @@ async fn pass(state: &AppState, org: &str) -> Result<Pass, ApiError> {
         }
     }
     tx.commit().await?;
+    state.totals.wake(state);
     Ok(Pass {
         removed: victims.len(),
         freed: used.saturating_sub(remaining),

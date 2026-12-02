@@ -22,8 +22,34 @@ use crate::storage::{Storage, StoredObject};
 const SESSION_LIMIT: usize = 1024 * 1024;
 const SESSION_SECONDS: i64 = 3600;
 const CANDIDATES: usize = 32768;
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 static READ_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static ACCESS_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
+/// The two Bazel remote-cache namespaces: content-addressed blobs and action
+/// results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Cas,
+    Ac,
+}
+
+impl Kind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cas => "cas",
+            Self::Ac => "ac",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cas" => Some(Self::Cas),
+            "ac" => Some(Self::Ac),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -54,14 +80,185 @@ struct Entry {
     accessed: i64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// Explicit state of an index object in storage, separating absent entries
+/// from interrupted retirement tombstones (`null`).
+enum IndexRecord {
+    Missing,
+    Tombstone,
+    Live {
+        entry: Entry,
+        version: UpdateVersion,
+    },
+}
+
+/// Where a resumable ByteStream upload's chunk lives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "key", rename_all = "snake_case")]
+enum ChunkRef {
+    Staged(String),
+    VerifiedCandidate(String),
+}
+
+impl ChunkRef {
+    fn key(&self) -> &str {
+        match self {
+            Self::Staged(key) | Self::VerifiedCandidate(key) => key,
+        }
+    }
+}
+
+/// Explicit lifecycle of a resumable ByteStream upload session.
+///
+/// ```text
+/// Open ──finish_upload──▶ Sealed ──publish──▶ Complete
+///   │
+///   └──single verified candidate──▶ (published directly via CAS index)
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+enum SessionStage {
+    Open { chunks: Vec<ChunkRef> },
+    Sealed { chunks: Vec<ChunkRef> },
+    Complete,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Session {
     expires: i64,
-    revision: String,
+    committed: u64,
+    stage: SessionStage,
+}
+
+/// Legacy session JSON layout written before `SessionStage` became explicit.
+#[derive(Deserialize)]
+struct LegacySession {
+    expires: i64,
     chunks: Vec<String>,
     committed: u64,
     sealed: bool,
     complete: bool,
+}
+
+enum FinishPlan {
+    AlreadyComplete,
+    PublishVerifiedCandidate(String),
+    Assemble {
+        chunks: Vec<String>,
+        needs_seal_write: bool,
+    },
+}
+
+impl Session {
+    fn new(now: i64) -> Self {
+        Self {
+            expires: now + SESSION_SECONDS,
+            committed: 0,
+            stage: SessionStage::Open { chunks: Vec::new() },
+        }
+    }
+
+    fn from_bytes(bytes: &[u8], prefix: &str) -> io::Result<Self> {
+        if let Ok(session) = serde_json::from_slice::<Self>(bytes) {
+            return Ok(session);
+        }
+        let legacy: LegacySession = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+        let candidate_prefix = format!("{prefix}/objects/cas/");
+        let chunks = legacy
+            .chunks
+            .into_iter()
+            .map(|key| {
+                if key.starts_with(&candidate_prefix) {
+                    ChunkRef::VerifiedCandidate(key)
+                } else {
+                    ChunkRef::Staged(key)
+                }
+            })
+            .collect();
+        let stage = if legacy.complete {
+            SessionStage::Complete
+        } else if legacy.sealed {
+            SessionStage::Sealed { chunks }
+        } else {
+            SessionStage::Open { chunks }
+        };
+        Ok(Self {
+            expires: legacy.expires,
+            committed: legacy.committed,
+            stage,
+        })
+    }
+
+    fn is_expired(&self, now: i64) -> bool {
+        self.expires < now
+    }
+
+    fn is_complete(&self) -> bool {
+        matches!(self.stage, SessionStage::Complete)
+    }
+
+    fn open_chunks(&self, offset: u64, now: i64) -> io::Result<&[ChunkRef]> {
+        if self.is_expired(now) {
+            return Err(invalid("Upload session expired; use a new upload ID"));
+        }
+        match &self.stage {
+            SessionStage::Open { chunks } if self.committed == offset => Ok(chunks),
+            _ => Err(invalid("Upload offset does not match committed size")),
+        }
+    }
+
+    fn push_open_chunk(&mut self, chunk: Option<ChunkRef>, committed: u64) {
+        if let SessionStage::Open { chunks } = &mut self.stage {
+            if let Some(chunk) = chunk {
+                chunks.push(chunk);
+            }
+            self.committed = committed;
+        }
+    }
+
+    fn checkpoint(&mut self, key: String, committed: u64) {
+        self.stage = SessionStage::Open {
+            chunks: vec![ChunkRef::Staged(key)],
+        };
+        self.committed = committed;
+    }
+
+    fn finish_plan(&mut self, size: u64, now: i64) -> io::Result<FinishPlan> {
+        if self.is_expired(now) {
+            return Err(invalid("Upload session expired; use a new upload ID"));
+        }
+        if self.committed != size {
+            return Err(invalid("Upload is incomplete"));
+        }
+        match &mut self.stage {
+            SessionStage::Complete => Ok(FinishPlan::AlreadyComplete),
+            SessionStage::Open { chunks } => {
+                if let [ChunkRef::VerifiedCandidate(key)] = chunks.as_slice() {
+                    return Ok(FinishPlan::PublishVerifiedCandidate(key.clone()));
+                }
+                let keys = chunks.iter().map(|c| c.key().to_owned()).collect();
+                let owned = std::mem::take(chunks);
+                self.stage = SessionStage::Sealed { chunks: owned };
+                Ok(FinishPlan::Assemble {
+                    chunks: keys,
+                    needs_seal_write: true,
+                })
+            }
+            SessionStage::Sealed { chunks } => Ok(FinishPlan::Assemble {
+                chunks: chunks.iter().map(|c| c.key().to_owned()).collect(),
+                needs_seal_write: false,
+            }),
+        }
+    }
+
+    fn mark_complete(&mut self) -> Vec<String> {
+        let old = std::mem::replace(&mut self.stage, SessionStage::Complete);
+        match old {
+            SessionStage::Open { chunks } | SessionStage::Sealed { chunks } => {
+                chunks.into_iter().map(|c| c.key().to_owned()).collect()
+            }
+            SessionStage::Complete => Vec::new(),
+        }
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -96,18 +293,22 @@ impl Store {
         8 * 1024_u64.pow(3)
     }
 
-    fn entry_key(&self, kind: &str, digest: &str) -> io::Result<Path> {
-        if !matches!(kind, "cas" | "ac") || !crate::cache::sha256_hex(digest) {
+    fn entry_key(&self, kind: Kind, digest: &str) -> io::Result<Path> {
+        if !crate::cache::sha256_hex(digest) {
             return Err(invalid("Invalid Bazel digest"));
         }
-        Ok(Path::from(format!("{}/index/{kind}/{digest}", self.prefix)))
+        Ok(Path::from(format!(
+            "{}/index/{}/{digest}",
+            self.prefix,
+            kind.as_str()
+        )))
     }
 
     fn marker(&self, key: &str) -> String {
         format!("{}/access/{}", self.prefix, key.rsplit('/').next().unwrap())
     }
 
-    async fn entry(&self, key: &Path) -> io::Result<(Option<Entry>, PutMode)> {
+    async fn entry(&self, key: &Path) -> io::Result<IndexRecord> {
         match self.metadata.get(key).await {
             Ok(object) => {
                 if object.meta.size > 4096 {
@@ -118,21 +319,28 @@ impl Store {
                     version: object.meta.version.clone(),
                 };
                 let bytes = object.bytes().await.map_err(storage_error)?;
-                Ok((
-                    serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-                    PutMode::Update(version),
-                ))
+                match serde_json::from_slice::<Option<Entry>>(&bytes).map_err(io::Error::other)? {
+                    Some(entry) => Ok(IndexRecord::Live { entry, version }),
+                    None => Ok(IndexRecord::Tombstone),
+                }
             }
-            Err(object_store::Error::NotFound { .. }) => Ok((None, PutMode::Create)),
+            Err(object_store::Error::NotFound { .. }) => Ok(IndexRecord::Missing),
             Err(error) => Err(storage_error(error)),
         }
     }
 
     pub async fn read(&self, kind: &str, digest: &str) -> io::Result<Option<StoredObject>> {
+        let kind = Kind::parse(kind).ok_or_else(|| invalid("Invalid Bazel digest"))?;
+        self.read_kind(kind, digest).await
+    }
+
+    pub(crate) async fn read_kind(
+        &self,
+        kind: Kind,
+        digest: &str,
+    ) -> io::Result<Option<StoredObject>> {
         let key = self.entry_key(kind, digest)?;
-        if kind == "cas"
-            && digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        {
+        if kind == Kind::Cas && digest == EMPTY_SHA256 {
             return Ok(Some(StoredObject {
                 metadata: object_store::ObjectMeta {
                     location: Path::from("empty"),
@@ -144,7 +352,7 @@ impl Store {
                 reader: Box::new(tokio::io::empty()),
             }));
         }
-        let (Some(entry), _) = self.entry(&key).await? else {
+        let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
             return Ok(None);
         };
         let object = match self.storage.open(true, &entry.key).await {
@@ -164,13 +372,23 @@ impl Store {
         kind: &str,
         digest: &str,
     ) -> io::Result<Option<object_store::ObjectMeta>> {
+        let kind = Kind::parse(kind).ok_or_else(|| invalid("Invalid Bazel digest"))?;
+        self.stat_kind(kind, digest).await
+    }
+
+    pub(crate) async fn stat_kind(
+        &self,
+        kind: Kind,
+        digest: &str,
+    ) -> io::Result<Option<object_store::ObjectMeta>> {
         let key = self.entry_key(kind, digest)?;
-        if kind == "cas"
-            && digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        {
-            return Ok(self.read(kind, digest).await?.map(|object| object.metadata));
+        if kind == Kind::Cas && digest == EMPTY_SHA256 {
+            return Ok(self
+                .read_kind(kind, digest)
+                .await?
+                .map(|object| object.metadata));
         }
-        let (Some(entry), _) = self.entry(&key).await? else {
+        let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
             return Ok(None);
         };
         let metadata = match self.storage.head(true, &entry.key).await {
@@ -202,6 +420,17 @@ impl Store {
     }
 
     pub async fn write(&self, kind: &str, digest: &str, size: u64, body: Body) -> io::Result<()> {
+        let kind = Kind::parse(kind).ok_or_else(|| invalid("Invalid Bazel digest"))?;
+        self.write_kind(kind, digest, size, body).await
+    }
+
+    pub(crate) async fn write_kind(
+        &self,
+        kind: Kind,
+        digest: &str,
+        size: u64,
+        body: Body,
+    ) -> io::Result<()> {
         let _changed = Changed(self);
         let index = self.entry_key(kind, digest)?;
         if size > self.max_blob_size() {
@@ -210,8 +439,9 @@ impl Store {
         // Physical keys are unique even for competing writes of one digest.
         // CAS bytes are verified; AC replacement is last completed publication.
         let key = format!(
-            "{}/objects/{kind}/{digest}/{}",
+            "{}/objects/{}/{digest}/{}",
             self.prefix,
+            kind.as_str(),
             uuid::Uuid::now_v7()
         );
         let hash = tokio::time::timeout(
@@ -232,7 +462,7 @@ impl Store {
                 error.message,
             )
         })?;
-        if kind == "cas" && hash != digest {
+        if kind == Kind::Cas && hash != digest {
             // No pointer can refer to a failed verification. An ambiguous object
             // completion is still found by the independent orphan sweep.
             self.storage.delete(true, &key).await?;
@@ -250,7 +480,7 @@ impl Store {
         memory: OwnedSemaphorePermit,
     ) -> io::Result<()> {
         let _changed = Changed(self);
-        let index = self.entry_key("cas", digest)?;
+        let index = self.entry_key(Kind::Cas, digest)?;
         let size = bytes.len() as u64;
         let key = self.verified_candidate(digest, &bytes)?;
         let metadata = self.metadata.clone();
@@ -311,8 +541,8 @@ impl Store {
             .map_ok(|object| async move { self.entry(&object.location).await })
             .try_buffer_unordered(32);
         let (mut count, mut size) = (0, 0u64);
-        while let Some((entry, _)) = entries.try_next().await? {
-            if let Some(entry) = entry {
+        while let Some(record) = entries.try_next().await? {
+            if let IndexRecord::Live { entry, .. } = record {
                 count += 1;
                 size = size.saturating_add(entry.size);
             }
@@ -344,12 +574,15 @@ impl Store {
             .list(Some(&prefix))
             .map_err(storage_error)
             .map_ok(|object| async move {
-                let (entry, mode) = self.entry(&object.location).await?;
-                let Some(mut entry) = entry else {
-                    // Finish a retirement interrupted after its tombstone PUT.
-                    // A replacement racing this DELETE may become a cache miss.
-                    self.storage.delete(true, object.location.as_ref()).await?;
-                    return Ok(None);
+                let (mut entry, version) = match self.entry(&object.location).await? {
+                    IndexRecord::Live { entry, version } => (entry, version),
+                    IndexRecord::Tombstone => {
+                        // Finish a retirement interrupted after its tombstone PUT.
+                        // A replacement racing this DELETE may become a cache miss.
+                        self.storage.delete(true, object.location.as_ref()).await?;
+                        return Ok(None);
+                    }
+                    IndexRecord::Missing => return Ok(None),
                 };
                 match self.storage.head(true, &self.marker(&entry.key)).await {
                     Ok(marker) => {
@@ -358,7 +591,7 @@ impl Store {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
-                Ok(Some((entry, object.location, mode)))
+                Ok(Some((entry, object.location, PutMode::Update(version))))
             })
             .try_buffer_unordered(32);
         let mut candidates = Vec::new();
@@ -431,8 +664,14 @@ impl Store {
             if parts.len() != 6 {
                 continue;
             }
-            let index = self.entry_key(parts[3], parts[4])?;
-            let (current, _) = self.entry(&index).await?;
+            let Some(kind) = Kind::parse(parts[3]) else {
+                continue;
+            };
+            let index = self.entry_key(kind, parts[4])?;
+            let current = match self.entry(&index).await? {
+                IndexRecord::Live { entry, .. } => Some(entry),
+                IndexRecord::Missing | IndexRecord::Tombstone => None,
+            };
             if current.is_none_or(|entry| entry.key != object.location.as_ref()) {
                 let receipt = object.location.as_ref().replace("/objects/", "/published/");
                 let published = match self.storage.head(true, &receipt).await {
@@ -493,34 +732,32 @@ impl Store {
         )
     }
 
-    async fn session(&self, key: &str) -> io::Result<(Session, PutMode)> {
+    async fn load_session(&self, key: &str) -> io::Result<Option<(Session, UpdateVersion)>> {
         match self.metadata.get(&Path::from(format!("{key}/state"))).await {
             Ok(object) => {
                 if object.meta.size > SESSION_LIMIT as u64 {
                     return Err(invalid("Upload session exceeds metadata limit"));
                 }
-                let mode = PutMode::Update(UpdateVersion {
+                let version = UpdateVersion {
                     e_tag: object.meta.e_tag.clone(),
                     version: object.meta.version.clone(),
-                });
+                };
                 let bytes = object.bytes().await.map_err(storage_error)?;
-                Ok((
-                    serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-                    mode,
-                ))
+                Ok(Some((Session::from_bytes(&bytes, &self.prefix)?, version)))
             }
-            Err(object_store::Error::NotFound { .. }) => Ok((Session::default(), PutMode::Create)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(storage_error(error)),
         }
     }
 
-    async fn save_session(
-        &self,
-        key: &str,
-        session: &mut Session,
-        mode: PutMode,
-    ) -> io::Result<()> {
-        session.revision = uuid::Uuid::now_v7().to_string();
+    async fn load_or_create_session(&self, key: &str, now: i64) -> io::Result<(Session, PutMode)> {
+        match self.load_session(key).await? {
+            Some((session, version)) => Ok((session, PutMode::Update(version))),
+            None => Ok((Session::new(now), PutMode::Create)),
+        }
+    }
+
+    async fn save_session(&self, key: &str, session: &Session, mode: PutMode) -> io::Result<()> {
         let bytes = serde_json::to_vec(session).map_err(io::Error::other)?;
         if bytes.len() > SESSION_LIMIT {
             return Err(invalid("Upload session exceeds metadata limit"));
@@ -546,20 +783,25 @@ impl Store {
         size: u64,
     ) -> io::Result<(u64, bool)> {
         if self
-            .stat("cas", digest)
+            .stat_kind(Kind::Cas, digest)
             .await?
             .is_some_and(|object| object.size == size)
         {
             return Ok((size, true));
         }
-        let (session, _) = self.session(&self.session_key(resource)).await?;
-        if session.expires < Utc::now().timestamp() {
+        let Some((session, _)) = self.load_session(&self.session_key(resource)).await? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Upload session not found",
+            ));
+        };
+        if session.is_expired(Utc::now().timestamp()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Upload session not found",
             ));
         }
-        Ok((session.committed, session.complete))
+        Ok((session.committed, session.is_complete()))
     }
 
     pub(crate) async fn append(
@@ -571,39 +813,34 @@ impl Store {
         bytes: Vec<u8>,
     ) -> io::Result<u64> {
         let _changed = Changed(self);
-        self.entry_key("cas", digest)?;
+        self.entry_key(Kind::Cas, digest)?;
         let key = self.session_key(resource);
         if size > self.max_blob_size() || bytes.len() > 8 * 1024 * 1024 {
             return Err(invalid("Upload exceeds capacity"));
         }
-        let (mut session, mode) = self.session(&key).await?;
-        if matches!(mode, PutMode::Create) {
-            session.expires = Utc::now().timestamp() + SESSION_SECONDS;
-        }
-        if session.expires < Utc::now().timestamp() {
-            return Err(invalid("Upload session expired; use a new upload ID"));
-        }
-        if session.sealed || session.complete || session.committed != offset {
-            return Err(invalid("Upload offset does not match committed size"));
-        }
+        let now = Utc::now().timestamp();
+        let (mut session, mode) = self.load_or_create_session(&key, now).await?;
+        session.open_chunks(offset, now)?;
         let next = offset
             .checked_add(bytes.len() as u64)
             .filter(|n| *n <= size)
             .ok_or_else(|| invalid("Upload exceeds declared size"))?;
-        if !bytes.is_empty() {
+        let chunk = if !bytes.is_empty() {
             // A complete receive buffer can be verified before its first PUT.
             // Store it at its immutable final location, but do not publish until
             // finish_write. Unpublished candidates retain the two-hour GC grace.
             let chunk = if offset == 0 && next == size {
-                self.verified_candidate(digest, &bytes)?
+                ChunkRef::VerifiedCandidate(self.verified_candidate(digest, &bytes)?)
             } else {
-                format!("{key}/chunks/{}", uuid::Uuid::now_v7())
+                ChunkRef::Staged(format!("{key}/chunks/{}", uuid::Uuid::now_v7()))
             };
-            self.storage.put(true, &chunk, &bytes).await?;
-            session.chunks.push(chunk);
-        }
-        session.committed = next;
-        self.save_session(&key, &mut session, mode).await?;
+            self.storage.put(true, chunk.key(), &bytes).await?;
+            Some(chunk)
+        } else {
+            None
+        };
+        session.push_open_chunk(chunk, next);
+        self.save_session(&key, &session, mode).await?;
         Ok(next)
     }
 
@@ -619,25 +856,25 @@ impl Store {
         finished: Arc<AtomicBool>,
     ) -> io::Result<u64> {
         let _changed = Changed(self);
-        let index = self.entry_key("cas", digest)?;
+        let index = self.entry_key(Kind::Cas, digest)?;
         if size > self.max_blob_size() {
             return Err(invalid("Upload exceeds capacity"));
         }
+        let now = Utc::now().timestamp();
         let session_key = self.session_key(resource);
-        let (mut session, mode) = self.session(&session_key).await?;
-        if matches!(mode, PutMode::Create) {
-            session.expires = Utc::now().timestamp() + SESSION_SECONDS;
-        }
-        if session.expires < Utc::now().timestamp() || session.committed != offset {
-            return Err(invalid("Upload session expired or offset changed"));
-        }
+        let (mut session, mode) = self.load_or_create_session(&session_key, now).await?;
+        let prior_keys: Vec<String> = session
+            .open_chunks(offset, now)?
+            .iter()
+            .map(|c| c.key().to_owned())
+            .collect();
         let key = format!(
             "{}/objects/cas/{digest}/{}",
             self.prefix,
             uuid::Uuid::now_v7()
         );
         let storage = self.storage.clone();
-        let prefixes = stream::iter(session.chunks.clone().into_iter().map(move |key| {
+        let prefixes = stream::iter(prior_keys.into_iter().map(move |key| {
             let storage = storage.clone();
             async move {
                 let object = storage.open(true, &key).await?;
@@ -659,11 +896,8 @@ impl Store {
             // CAS only arbitrates competing updates to this upload ID, never
             // publication or another user's progress. Retain old prefixes for
             // racing readers; the orphan sweep removes them after its grace.
-            session.chunks = vec![key];
-            session.committed = received;
-            session.sealed = false;
-            session.complete = false;
-            self.save_session(&session_key, &mut session, mode).await?;
+            session.checkpoint(key, received);
+            self.save_session(&session_key, &session, mode).await?;
         }
         Ok(received)
     }
@@ -676,34 +910,33 @@ impl Store {
     ) -> io::Result<()> {
         let _changed = Changed(self);
         let key = self.session_key(resource);
-        let (mut session, mode) = self.session(&key).await?;
-        if session.expires < Utc::now().timestamp() {
+        let Some((mut session, version)) = self.load_session(&key).await? else {
             return Err(invalid("Upload session expired; use a new upload ID"));
-        }
-        if session.committed != size {
-            return Err(invalid("Upload is incomplete"));
-        }
-        let candidate_prefix = format!("{}/objects/cas/{digest}/", self.prefix);
-        let candidate =
-            session.chunks.len() == 1 && session.chunks[0].starts_with(&candidate_prefix);
-        if candidate {
-            // A single complete candidate was verified before its session was
-            // saved. It needs no sealing or payload transfer. upload_status
-            // observes completion through the published index.
-            return self
-                .publish(
-                    self.entry_key("cas", digest)?,
-                    session.chunks[0].clone(),
-                    size,
-                )
-                .await;
-        }
-        if !session.sealed {
-            session.sealed = true;
-            self.save_session(&key, &mut session, mode).await?;
-        }
+        };
+        let plan = session.finish_plan(size, Utc::now().timestamp())?;
+        let chunks = match plan {
+            FinishPlan::AlreadyComplete => return Ok(()),
+            FinishPlan::PublishVerifiedCandidate(candidate_key) => {
+                // A single complete candidate was verified before its session was
+                // saved. It needs no sealing or payload transfer. upload_status
+                // observes completion through the published index.
+                return self
+                    .publish(self.entry_key(Kind::Cas, digest)?, candidate_key, size)
+                    .await;
+            }
+            FinishPlan::Assemble {
+                chunks,
+                needs_seal_write,
+            } => {
+                if needs_seal_write {
+                    self.save_session(&key, &session, PutMode::Update(version))
+                        .await?;
+                }
+                chunks
+            }
+        };
         let storage = self.storage.clone();
-        let bodies = stream::iter(session.chunks.clone().into_iter().map(move |key| {
+        let bodies = stream::iter(chunks.into_iter().map(move |key| {
             let storage = storage.clone();
             async move {
                 let object = storage.open(true, &key).await?;
@@ -711,14 +944,62 @@ impl Store {
             }
         }))
         .buffered(1);
-        self.write("cas", digest, size, Body::from_stream(bodies.try_flatten()))
+        self.write_kind(
+            Kind::Cas,
+            digest,
+            size,
+            Body::from_stream(bodies.try_flatten()),
+        )
+        .await?;
+        let Some((mut session, version)) = self.load_session(&key).await? else {
+            return Ok(());
+        };
+        let to_delete = session.mark_complete();
+        self.save_session(&key, &session, PutMode::Update(version))
             .await?;
-        let (mut session, mode) = self.session(&key).await?;
-        session.complete = true;
-        self.save_session(&key, &mut session, mode).await?;
-        for chunk in session.chunks {
+        for chunk in to_delete {
             self.storage.delete(true, &chunk).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_stage_rejects_writes_after_seal_or_complete() {
+        let now = 1_000;
+        let mut session = Session::new(now);
+        assert!(session.open_chunks(0, now).is_ok());
+        session.push_open_chunk(Some(ChunkRef::Staged("c1".into())), 5);
+        assert!(session.open_chunks(0, now).is_err());
+        assert!(session.open_chunks(5, now).is_ok());
+        assert!(matches!(
+            session.finish_plan(5, now).unwrap(),
+            FinishPlan::Assemble {
+                needs_seal_write: true,
+                ..
+            }
+        ));
+        // Sealed sessions refuse further open writes (including write_stream).
+        assert!(session.open_chunks(5, now).is_err());
+        let removed = session.mark_complete();
+        assert_eq!(removed, vec!["c1".to_owned()]);
+        assert!(session.is_complete());
+        assert!(session.open_chunks(5, now).is_err());
+    }
+
+    #[test]
+    fn session_deserializes_legacy_json() {
+        let raw = br#"{"expires":2000,"revision":"r1","chunks":["bazel/g/objects/cas/abc/1"],"committed":4,"sealed":false,"complete":false}"#;
+        let session = Session::from_bytes(raw, "bazel/g").unwrap();
+        assert_eq!(session.committed, 4);
+        assert!(matches!(
+            session.stage,
+            SessionStage::Open { ref chunks }
+                if chunks == &[ChunkRef::VerifiedCandidate("bazel/g/objects/cas/abc/1".into())]
+        ));
     }
 }

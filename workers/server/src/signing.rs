@@ -12,7 +12,7 @@ use base64::{
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
 
-use crate::{config::Config, error::ApiError};
+use crate::{cache, config::Config, error::ApiError};
 
 const NIX32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
@@ -68,11 +68,7 @@ pub(crate) fn parse_nar_hash(raw: &str) -> Option<[u8; 32]> {
         .ok();
     }
     let hash = raw.strip_prefix("sha256:")?;
-    if hash.len() == 64
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if cache::sha256_hex(hash) {
         return hex::decode(hash).ok()?.try_into().ok();
     }
     if hash.len() != 52 {
@@ -98,7 +94,7 @@ fn signing_error() -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Cannot sign narinfo")
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
         && name.as_bytes()[0].is_ascii_alphanumeric()
@@ -108,7 +104,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 // atob-compatible decoding for persisted keys: optional padding and whitespace.
-fn decode_key(text: &str) -> Result<Zeroizing<Vec<u8>>, ApiError> {
+pub(crate) fn decode_key(text: &str) -> Result<Zeroizing<Vec<u8>>, ApiError> {
     let compact = Zeroizing::new(
         text.bytes()
             .filter(|c| !b" \t\n\r\x0c".contains(c))
@@ -138,6 +134,54 @@ fn import_key(bytes: &[u8]) -> Result<SigningKey, ApiError> {
     Ok(key)
 }
 
+/// Explicit versioned envelope for sealed per-cache signing keys.
+enum SealedFormat<'a> {
+    V1(&'a str),
+    V2 { id: &'a str, material: &'a str },
+}
+
+impl<'a> SealedFormat<'a> {
+    fn parse(sealed: &'a str) -> Option<Self> {
+        let mut parts = sealed.split(':');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("v1"), Some(material), None, None) => Some(Self::V1(material)),
+            (Some("v2"), Some(id), Some(material), None) if !id.is_empty() => {
+                Some(Self::V2 { id, material })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Explicit signing-key configuration decoded from a cache row's three
+/// nullable signing columns. Partial rows fail closed instead of falling back.
+enum CacheSigningConfig<'a> {
+    Shared,
+    PerCache {
+        name: &'a str,
+        public: &'a str,
+        sealed: &'a str,
+    },
+}
+
+impl<'a> CacheSigningConfig<'a> {
+    fn from_columns(
+        name: Option<&'a str>,
+        public: Option<&'a str>,
+        sealed: Option<&'a str>,
+    ) -> Result<Self, ApiError> {
+        match (name, public, sealed) {
+            (None, None, None) => Ok(Self::Shared),
+            (Some(name), Some(public), Some(sealed)) => Ok(Self::PerCache {
+                name,
+                public,
+                sealed,
+            }),
+            _ => Err(signing_error()),
+        }
+    }
+}
+
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn unseal(
     config: &Config,
@@ -149,14 +193,12 @@ fn unseal(
     if !valid_name(name) {
         return Err(signing_error());
     }
-    let parts: Vec<_> = sealed.split(':').collect();
-    let (material, aad) = match parts.as_slice() {
-        ["v1", material] => (*material, format!("cache:{cache_id}").into_bytes()),
-        ["v2", id, material] if !id.is_empty() => (
-            *material,
+    let (material, aad) = match SealedFormat::parse(sealed).ok_or_else(signing_error)? {
+        SealedFormat::V1(material) => (material, format!("cache:{cache_id}").into_bytes()),
+        SealedFormat::V2 { id, material } => (
+            material,
             serde_json::to_vec(&("v2", cache_id, id, name, public)).map_err(|_| signing_error())?,
         ),
-        _ => return Err(signing_error()),
     };
     let master = decode_key(&config.signing_master_key)?;
     if master.len() != 32 {
@@ -195,32 +237,32 @@ pub(crate) fn select_key(
     public: Option<&str>,
     sealed: Option<&str>,
 ) -> Result<Option<(String, SigningKey)>, ApiError> {
-    // Any populated column means per-cache signing; incomplete rows fail closed.
-    if name.is_some() || public.is_some() || sealed.is_some() {
-        let (name, public, sealed) = (
-            name.ok_or_else(signing_error)?,
-            public.ok_or_else(signing_error)?,
-            sealed.ok_or_else(signing_error)?,
-        );
-        return Ok(Some((
+    match CacheSigningConfig::from_columns(name, public, sealed)? {
+        CacheSigningConfig::PerCache {
+            name,
+            public,
+            sealed,
+        } => Ok(Some((
             name.to_owned(),
             unseal(config, cache_id, name, public, sealed)?,
-        )));
+        ))),
+        CacheSigningConfig::Shared => {
+            if config.require_cache_signing_keys {
+                return Err(signing_error());
+            }
+            if config.signing_private_key.is_empty() {
+                return Ok(None);
+            }
+            if !valid_name(&config.signing_key_name) {
+                return Err(signing_error());
+            }
+            let secret = decode_key(&config.signing_private_key)?;
+            Ok(Some((
+                config.signing_key_name.clone(),
+                import_key(&secret)?,
+            )))
+        }
     }
-    if config.require_cache_signing_keys {
-        return Err(signing_error());
-    }
-    if config.signing_private_key.is_empty() {
-        return Ok(None);
-    }
-    if !valid_name(&config.signing_key_name) {
-        return Err(signing_error());
-    }
-    let secret = decode_key(&config.signing_private_key)?;
-    Ok(Some((
-        config.signing_key_name.clone(),
-        import_key(&secret)?,
-    )))
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]

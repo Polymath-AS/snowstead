@@ -218,6 +218,25 @@ impl Permission {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnknownPermission;
+
+impl fmt::Display for UnknownPermission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "expected {}", Permission::names())
+    }
+}
+
+impl std::error::Error for UnknownPermission {}
+
+impl FromStr for Permission {
+    type Err = UnknownPermission;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or(UnknownPermission)
+    }
+}
+
 impl fmt::Display for Permission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -257,6 +276,9 @@ pub enum Entry {
 impl Entry {
     /// Read the `(kind, id)` text pair SQL reports an entry as.
     pub fn parse(kind: &str, id: &str) -> Option<Self> {
+        if id.is_empty() {
+            return None;
+        }
         match Protocol::parse(kind)? {
             Protocol::Nix => id.parse().ok().map(Self::Nix),
             Protocol::Go => Some(Self::Go(id.to_owned())),
@@ -333,6 +355,7 @@ mod tests {
         );
         for permission in Permission::ALL {
             assert_eq!(Permission::parse(permission.as_str()), Some(permission));
+            assert_eq!(permission.to_string().parse(), Ok(permission));
             let json = serde_json::to_value(permission).unwrap();
             assert_eq!(
                 serde_json::from_value::<Permission>(json).unwrap(),
@@ -340,6 +363,7 @@ mod tests {
             );
         }
         assert_eq!(Permission::parse("nix:read"), None);
+        assert_eq!("admin".parse::<Permission>(), Err(UnknownPermission));
         assert!(serde_json::from_str::<Permission>("\"admin\"").is_err());
         assert_eq!(
             Permission::names(),
@@ -369,6 +393,8 @@ mod tests {
         }
         assert_eq!(Entry::parse("nix", "7"), Some(Entry::Nix(7)));
         assert_eq!(Entry::parse("nix", "seven"), None);
+        assert_eq!(Entry::parse("go", ""), None);
+        assert_eq!(Entry::parse("sccache", ""), None);
         let go = Entry::compiler(Compiler::Go, "a".into());
         assert_eq!(go, Entry::Go("a".into()));
         assert_eq!(go.compiler_id(Compiler::Go), Some("a"));

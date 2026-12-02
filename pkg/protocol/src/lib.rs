@@ -432,7 +432,55 @@ impl UploadSession {
     fn retained(&self) -> Option<&RetainedSession> {
         self.job.as_ref().and_then(|job| job.retained.as_ref())
     }
+    /// Classify a session response into its explicit transfer disposition so
+    /// callers do not re-derive the matrix from `inline`, `status`, `prepared`,
+    /// and `receipt`.
+    pub fn disposition(
+        &self,
+        prepares_only: bool,
+    ) -> Result<SessionDisposition<'_>, InvalidSession> {
+        if prepares_only {
+            if self.prepared() {
+                return Ok(SessionDisposition::AlreadyPrepared);
+            }
+            if matches!(self.status(), Some(SessionStatus::Finalizing)) && !self.inline {
+                let receipt = self.receipt().ok_or(InvalidSession::MissingReceipt)?;
+                return Ok(SessionDisposition::RecoverMultipart(receipt));
+            }
+        }
+        if self.inline {
+            Ok(SessionDisposition::UploadInline)
+        } else {
+            Ok(SessionDisposition::UploadMultipart {
+                part_size: self.part_size,
+            })
+        }
+    }
 }
+
+/// What a client should do with an allocated or reused [`UploadSession`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionDisposition<'a> {
+    AlreadyPrepared,
+    RecoverMultipart(&'a Receipt),
+    UploadInline,
+    UploadMultipart { part_size: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidSession {
+    MissingReceipt,
+}
+
+impl fmt::Display for InvalidSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingReceipt => write!(f, "sealed multipart session has no receipt"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSession {}
 
 /// Push-job fields of an [`UploadSession`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +563,50 @@ pub struct ReservationResult {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Explicit outcome of a [`ReservationResult`] row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReservationOutcome {
+    Granted(Vec<PartGrant>),
+    Rejected { status: u16, error: Option<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidReservationResult {
+    ConflictingFields,
+    MissingOutcome,
+}
+
+impl fmt::Display for InvalidReservationResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConflictingFields => {
+                write!(
+                    f,
+                    "part reservation returned both grants and an error status"
+                )
+            }
+            Self::MissingOutcome => {
+                write!(f, "part reservation returned neither grants nor a status")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidReservationResult {}
+
+impl ReservationResult {
+    pub fn into_outcome(self) -> Result<ReservationOutcome, InvalidReservationResult> {
+        match (self.parts, self.status, self.error) {
+            (Some(parts), None, None) => Ok(ReservationOutcome::Granted(parts)),
+            (None, Some(status), error) => Ok(ReservationOutcome::Rejected { status, error }),
+            (Some(_), Some(_), _) | (Some(_), None, Some(_)) => {
+                Err(InvalidReservationResult::ConflictingFields)
+            }
+            (None, None, _) => Err(InvalidReservationResult::MissingOutcome),
+        }
+    }
 }
 
 /// `{"results": [...]}`, one row per session in request order.
@@ -624,13 +716,51 @@ pub struct UploadStatusRequest {
     pub sessions: Vec<String>,
 }
 
+/// Explicit outcome of an [`UploadResult`] row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadOutcome<'a> {
+    Published {
+        store_path_hash: Option<&'a str>,
+        already_existed: bool,
+    },
+    Prepared {
+        store_path_hash: Option<&'a str>,
+    },
+    Pending(UploadStage),
+    Failed {
+        status: u16,
+        error: Option<&'a str>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidUploadResult {
+    ConflictingFlags,
+    MissingOutcome,
+}
+
+impl fmt::Display for InvalidUploadResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConflictingFlags => write!(f, "upload result has conflicting outcome flags"),
+            Self::MissingOutcome => write!(f, "upload result has no terminal or pending outcome"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidUploadResult {}
+
 impl UploadResult {
     pub fn pending(session_id: &str, stage: UploadStage) -> Self {
         Self {
+            session_id: session_id.to_owned(),
             stage: Some(stage),
+            store_path_hash: None,
+            published: false,
+            prepared: false,
+            already_existed: false,
             status: Some(202),
             error: None,
-            ..Self::failed(session_id, 202, "")
         }
     }
     pub fn published(session_id: &str, store_path_hash: &str) -> Self {
@@ -664,6 +794,41 @@ impl UploadResult {
             status: Some(status),
             error: Some(error.to_owned()),
         }
+    }
+    pub fn classify(&self) -> Result<UploadOutcome<'_>, InvalidUploadResult> {
+        if self.published && self.prepared {
+            return Err(InvalidUploadResult::ConflictingFlags);
+        }
+        if self.published {
+            if self.stage.is_some() || self.error.is_some() {
+                return Err(InvalidUploadResult::ConflictingFlags);
+            }
+            return Ok(UploadOutcome::Published {
+                store_path_hash: self.store_path_hash.as_deref(),
+                already_existed: self.already_existed,
+            });
+        }
+        if self.prepared {
+            if self.stage.is_some() || self.error.is_some() {
+                return Err(InvalidUploadResult::ConflictingFlags);
+            }
+            return Ok(UploadOutcome::Prepared {
+                store_path_hash: self.store_path_hash.as_deref(),
+            });
+        }
+        if let Some(stage) = self.stage {
+            if self.status != Some(202) || self.error.is_some() {
+                return Err(InvalidUploadResult::ConflictingFlags);
+            }
+            return Ok(UploadOutcome::Pending(stage));
+        }
+        if let Some(status) = self.status {
+            return Ok(UploadOutcome::Failed {
+                status,
+                error: self.error.as_deref(),
+            });
+        }
+        Err(InvalidUploadResult::MissingOutcome)
     }
 }
 
@@ -879,6 +1044,33 @@ pub struct MemberSession {
 
 /// Capacity-blocked publication, as [`PushJobMember::publication_error`].
 pub const CAPACITY_BLOCKED: &str = "capacity_blocked";
+
+/// Explicit progress state of a [`PushJobMember`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberStatus<'a> {
+    Available,
+    Blocked(&'a str),
+    Prepared,
+    Incomplete,
+}
+
+impl PushJobMember {
+    pub fn status(&self) -> MemberStatus<'_> {
+        if self.available {
+            MemberStatus::Available
+        } else if let Some(error) = self.publication_error.as_deref() {
+            MemberStatus::Blocked(error)
+        } else if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.prepared)
+        {
+            MemberStatus::Prepared
+        } else {
+            MemberStatus::Incomplete
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

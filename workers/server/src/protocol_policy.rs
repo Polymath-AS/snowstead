@@ -18,6 +18,7 @@ const MAX_KEYS: usize = 16_384;
 pub(crate) enum CallerLimit {
     Push,
     Read,
+    Management,
 }
 
 impl CallerLimit {
@@ -25,6 +26,7 @@ impl CallerLimit {
         match self {
             Self::Push => 6000,
             Self::Read => 12000,
+            Self::Management => 600,
         }
     }
 }
@@ -167,7 +169,11 @@ mod tests {
     fn caller_windows_boundaries_and_memory() {
         let limits = ProtocolLimits::default();
         let now = Instant::now();
-        for kind in [CallerLimit::Push, CallerLimit::Read] {
+        for kind in [
+            CallerLimit::Push,
+            CallerLimit::Read,
+            CallerLimit::Management,
+        ] {
             for _ in 0..kind.requests() {
                 limits.check_at(kind, key("actor"), now).unwrap();
             }
