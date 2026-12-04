@@ -30,6 +30,13 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 static MEASUREMENTS: OnceLock<Measurements> = OnceLock::new();
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+/// Bucket edges in seconds, from sub-millisecond reads to minute-long uploads.
+/// The SDK's defaults assume milliseconds and put every request in one bucket.
+const SECONDS_BUCKETS: [f64; 16] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+    60.0,
+];
+
 /// Install the embedding application's meter before constructing database pools.
 pub fn init_metrics(meter: Meter) {
     let _ = MEASUREMENTS.set(Measurements {
@@ -37,18 +44,22 @@ pub fn init_metrics(meter: Meter) {
         headers: meter
             .f64_histogram("snowstead.http.headers_duration")
             .with_unit("s")
+            .with_boundaries(SECONDS_BUCKETS.to_vec())
             .build(),
         body: meter
             .f64_histogram("snowstead.http.body_duration")
             .with_unit("s")
+            .with_boundaries(SECONDS_BUCKETS.to_vec())
             .build(),
         operations: meter
             .f64_histogram("snowstead.operation.duration")
             .with_unit("s")
+            .with_boundaries(SECONDS_BUCKETS.to_vec())
             .build(),
         pool_wait: meter
             .f64_histogram("snowstead.database.pool_acquire_duration")
             .with_unit("s")
+            .with_boundaries(SECONDS_BUCKETS.to_vec())
             .build(),
     });
 }
