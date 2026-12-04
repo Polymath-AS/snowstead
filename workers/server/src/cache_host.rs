@@ -259,10 +259,18 @@ pub(crate) async fn ingress(
                 }
             }
         };
-    // Every alias hit must observe current SQL policy, even with a warm CDN.
-    response
-        .headers_mut()
-        .insert("cloudflare-cdn-cache-control", "no-store".parse().unwrap());
+    // Alias hits observe current SQL policy at the origin. The one exception is
+    // public Nix metadata the read handler marks itself: migration 0022 purges
+    // those edge copies whenever the policy or publication behind them changes.
+    if response
+        .extensions()
+        .get::<crate::reads::EdgeCacheable>()
+        .is_none()
+    {
+        response
+            .headers_mut()
+            .insert("cloudflare-cdn-cache-control", "no-store".parse().unwrap());
+    }
     response
 }
 

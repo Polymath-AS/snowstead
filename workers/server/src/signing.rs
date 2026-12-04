@@ -316,16 +316,31 @@ pub(crate) fn render_with_key(
     nar: &Narinfo,
     key: Option<(&str, &SigningKey)>,
 ) -> Result<String, ApiError> {
-    let digest = parse_nar_hash(&nar.nar_hash).ok_or_else(signing_error)?;
-    let hash = format!("sha256:{}", nix32(&digest));
     let prefix = if is_private {
         String::new()
     } else {
         "../".repeat(cache_path.split('/').count())
     };
+    render_at(
+        &format!("{prefix}nar/{}/{}.nar", nar.file_hash, nar.compression),
+        nar,
+        key,
+    )
+}
+
+/// Render with an explicit `URL:`, relative to the cache or absolute. The
+/// signature covers the store path, not the URL, so any location serving the
+/// same compressed bytes is valid.
+pub(crate) fn render_at(
+    url: &str,
+    nar: &Narinfo,
+    key: Option<(&str, &SigningKey)>,
+) -> Result<String, ApiError> {
+    let digest = parse_nar_hash(&nar.nar_hash).ok_or_else(signing_error)?;
+    let hash = format!("sha256:{}", nix32(&digest));
     let mut lines = vec![
         format!("StorePath: {}", nar.store_path),
-        format!("URL: {prefix}nar/{}/{}.nar", nar.file_hash, nar.compression),
+        format!("URL: {url}"),
         format!("Compression: {}", nar.compression),
         format!("FileHash: sha256:{}", nar.file_hash),
         format!("FileSize: {}", nar.file_size),

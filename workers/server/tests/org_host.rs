@@ -782,3 +782,208 @@ async fn other_organization_host_paths_stay_nix_reads(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// Records every purge body; `refuse` makes the provider reject them.
+#[derive(Default)]
+struct Purges {
+    sent: std::sync::Mutex<Vec<serde_json::Value>>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl snowstead_server::cdn::PurgeTransport for Purges {
+    fn send(
+        &self,
+        targets: serde_json::Value,
+    ) -> futures_util::future::BoxFuture<'_, Result<snowstead_server::cdn::PurgeOutcome, ()>> {
+        self.sent.lock().unwrap().push(targets);
+        let refused = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(if refused {
+                snowstead_server::cdn::PurgeOutcome::Refused
+            } else {
+                snowstead_server::cdn::PurgeOutcome::Succeeded
+            })
+        })
+    }
+}
+
+/// Public Nix metadata on organization hosts may be edge-cached only because
+/// every change to it is purged: publication, withdrawal, visibility, and
+/// slug changes, but never private caches or unrelated cache updates.
+#[sqlx::test(migrator = "snowstead_server::migrations::MIGRATOR")]
+async fn public_org_host_metadata_is_edge_cached_and_purged_on_change(pool: PgPool) {
+    const HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const EDGE: &str = "cloudflare-cdn-cache-control";
+    sqlx::raw_sql(
+        "INSERT INTO orgs(id,slug) VALUES ('org_a','alpha');
+         INSERT INTO caches(name,org_id,is_public) VALUES ('open','org_a',true),('closed','org_a',false);
+         INSERT INTO cache_protocols(cache_id,protocol) SELECT id,'nix' FROM caches;
+         INSERT INTO blob_objects(file_hash,file_size,compression,r2_key) VALUES (repeat('a',64),32,'zstd','nar/a');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let publish = |cache: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO published_paths(cache_id,store_path_hash,store_path,nar_hash,nar_size,blob_object_id)
+                 SELECT c.id,$2,'/nix/store/' || $2 || '-x','sha256:' || repeat('0',64),32,b.id
+                 FROM caches c, blob_objects b WHERE c.name=$1",
+            )
+            .bind(cache)
+            .bind(HASH)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let purges = std::sync::Arc::new(Purges::default());
+    let state = AppState::new(
+        pool.clone(),
+        Config {
+            public_cache_origin: "https://cdn.snowstead.com".into(),
+            ..config("snowstead.com")
+        },
+        common::storage(),
+        reqwest::Client::new(),
+    )
+    .unwrap();
+    // Without a purge transport nothing may be marked for the edge.
+    let plain = common::router(state.clone());
+    let state = state.with_cdn(purges.clone()).unwrap();
+    let app = common::router(state.clone());
+    let narinfo = format!("/open/{HASH}.narinfo");
+    let get = |app: &Router, host: &'static str, path: String| {
+        let app = app.clone();
+        async move { send(&app, "GET", Some(host), &path, None, &[], b"").await }
+    };
+    let sent = || std::mem::take(&mut *purges.sent.lock().unwrap());
+
+    let (status, headers, _) = get(&app, "alpha.snowstead.com", narinfo.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers[EDGE], "max-age=3600", "misses are edge-cached");
+    assert_eq!(
+        headers["cache-control"], "no-store",
+        "clients still revalidate"
+    );
+    let (_, headers, _) = get(&app, "alpha.snowstead.com", "/open/nix-cache-info".into()).await;
+    assert_eq!(headers[EDGE], "max-age=3600");
+    let (_, headers, _) = get(&plain, "alpha.snowstead.com", narinfo.clone()).await;
+    assert!(
+        headers.get(EDGE).is_none_or(|v| v == "no-store"),
+        "no transport, no edge copy"
+    );
+    let (_, headers, _) = get(&app, "api.snowstead.com", format!("/alpha{narinfo}")).await;
+    assert!(
+        headers.get(EDGE).is_none_or(|v| v == "no-store"),
+        "only organization hosts"
+    );
+    let (status, headers, _) = get(
+        &app,
+        "alpha.snowstead.com",
+        format!("/closed/{HASH}.narinfo"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        headers.get(EDGE).is_none_or(|v| v == "no-store"),
+        "never private caches"
+    );
+
+    // Publication purges the cached miss now, then once more after any
+    // response computed before the commit could have reached the edge.
+    publish("open").await;
+    publish("closed").await;
+    let url = format!("https://alpha.snowstead.com/open/{HASH}.narinfo");
+    let next = snowstead_server::cdn::drain_edge(&state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent(), [json!({"files": [url]})]);
+    assert!(next > std::time::Duration::from_secs(5), "{next:?}");
+    let (status, headers, body) = get(&app, "alpha.snowstead.com", narinfo.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(headers[EDGE], "max-age=3600");
+    // Nix fetches the public NAR from the CDN directly, without the redirect.
+    let blob = format!("nar/{}/zstd.nar", "a".repeat(64));
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains(&format!("\nURL: https://cdn.snowstead.com/{blob}\n")),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (_, _, body) = get(&app, "api.snowstead.com", format!("/alpha{narinfo}")).await;
+    assert!(
+        String::from_utf8_lossy(&body).contains(&format!("\nURL: {blob}\n")),
+        "canonical reads keep relative URLs: {}",
+        String::from_utf8_lossy(&body)
+    );
+    sqlx::query("UPDATE edge_invalidations SET not_before = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        snowstead_server::cdn::drain_edge(&state).await.unwrap(),
+        None
+    );
+    assert_eq!(sent(), [json!({"files": [url]})]);
+
+    // Totals and other columns change constantly; they must not purge.
+    sqlx::query("UPDATE caches SET path_count = path_count + 1, size = size + 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        snowstead_server::cdn::drain_edge(&state).await.unwrap(),
+        None
+    );
+    assert!(sent().is_empty());
+
+    // A refused purge keeps its rows; the next drain delivers them.
+    sqlx::query("DELETE FROM published_paths")
+        .execute(&pool)
+        .await
+        .unwrap();
+    purges
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(snowstead_server::cdn::drain_edge(&state).await.is_err());
+    sent();
+    // While purges fail, no new edge copies are made.
+    let (_, headers, _) = get(&app, "alpha.snowstead.com", narinfo.clone()).await;
+    assert_eq!(headers[EDGE], "no-store");
+    purges
+        .refuse
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    snowstead_server::cdn::drain_edge(&state).await.unwrap();
+    assert_eq!(
+        sent(),
+        [json!({"files": [url]})],
+        "withdrawal purges the hit"
+    );
+    let (_, headers, _) = get(&app, "alpha.snowstead.com", narinfo.clone()).await;
+    assert_eq!(
+        headers[EDGE], "max-age=3600",
+        "recovers once purges succeed"
+    );
+
+    sqlx::query("UPDATE caches SET is_public = false WHERE name = 'open'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    snowstead_server::cdn::drain_edge(&state).await.unwrap();
+    assert_eq!(sent(), [json!({"prefixes": ["alpha.snowstead.com/open/"]})]);
+
+    // Private caches enqueue nothing, so a later slug change purges the host.
+    sqlx::query("UPDATE caches SET is_public = true WHERE name = 'open'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE orgs SET slug = 'renamed' WHERE id = 'org_a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    snowstead_server::cdn::drain_edge(&state).await.unwrap();
+    assert_eq!(sent(), [json!({"hosts": ["alpha.snowstead.com"]})]);
+}

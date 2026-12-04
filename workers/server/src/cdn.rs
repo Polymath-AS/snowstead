@@ -563,6 +563,209 @@ async fn request(transport: &dyn PurgeTransport, body: &Value) -> Result<(), Fai
     unreachable!()
 }
 
+/// Whether public Nix reads on organization hosts may be cached at the edge.
+/// Only when their invalidations can be delivered: without a purge transport
+/// an edge copy could outlive the publication it describes.
+pub(crate) fn edge_reads(state: &AppState) -> bool {
+    state.cdn.is_some()
+        && !state.config.cache_host_suffix.is_empty()
+        && EDGE_PURGING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cleared while purges fail, so a provider outage stops new edge copies
+/// instead of letting them outlive changes for their full lifetime.
+static EDGE_PURGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+const EDGE_CHANNEL: &str = "edge_invalidations";
+const EDGE_BATCH: i64 = 1000;
+/// Fallback wake when a notification is lost, and the longest wait for rows
+/// whose purge is deferred.
+const EDGE_IDLE: Duration = Duration::from_secs(30);
+
+/// Deliver `edge_invalidations` (migration 0022) until `stopped`. Triggers
+/// notify on every change; a dedicated connection listens, so idle costs no
+/// queries and published paths stop missing at the edge within moments.
+pub(crate) async fn run_edge(state: AppState, stopped: tokio_util::sync::CancellationToken) {
+    let mut listener = None;
+    let mut backoff = Duration::from_secs(1);
+    // Every await observes shutdown: a drain waiting on a busy pool must not
+    // hold up a graceful stop. An abandoned drain rolls back; its rows stay.
+    loop {
+        let drained = tokio::select! {
+            _ = stopped.cancelled() => return,
+            drained = drain_edge(&state) => drained,
+        };
+        let wait = match drained {
+            Ok(Some(due)) => due,
+            Ok(None) => EDGE_IDLE,
+            Err(_) => {
+                tracing::warn!("Edge invalidations retained for retry");
+                backoff = (backoff * 2).min(EDGE_IDLE);
+                backoff
+            }
+        };
+        if wait.is_zero() {
+            continue;
+        }
+        if listener.is_none() {
+            listener = tokio::select! {
+                _ = stopped.cancelled() => return,
+                listener = edge_listener(&state) => listener,
+            };
+        }
+        let notified = async {
+            match listener.as_mut() {
+                Some(listener) => listener.recv().await.map(|_| ()),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = stopped.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+            received = notified => {
+                if received.is_err() {
+                    listener = None;
+                } else {
+                    backoff = Duration::from_secs(1);
+                }
+            }
+        }
+    }
+}
+
+async fn edge_listener(state: &AppState) -> Option<sqlx::postgres::PgListener> {
+    // A separate one-connection pool: the listener holds its connection for
+    // good and must not shrink the request pool.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .connect_with((*state.pool.connect_options()).clone())
+        .await
+        .ok()?;
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await.ok()?;
+    listener.listen(EDGE_CHANNEL).await.ok()?;
+    Some(listener)
+}
+
+/// Purge one batch of due edge invalidations; `run_edge` calls this. Returns
+/// how long until the next row is due: zero when more are due now, `None`
+/// when the outbox is empty. A failed purge keeps the whole batch queued.
+#[cfg_attr(
+    feature = "observability",
+    tracing::instrument(target = "snowstead_observability", skip_all, name = "cdn.edge_drain")
+)]
+pub async fn drain_edge(state: &AppState) -> Result<Option<Duration>, ApiError> {
+    let mut tx = state.pool.begin().await?;
+    let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, host, cache_name, store_path_hash FROM edge_invalidations \
+         WHERE not_before <= now() ORDER BY not_before, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(EDGE_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !rows.is_empty() {
+        // Nothing is edge-cached without a transport, so there is nothing to
+        // purge; the rows only need retiring.
+        if let Some(transport) = state
+            .cdn
+            .as_deref()
+            .filter(|_| !state.config.cache_host_suffix.is_empty())
+        {
+            let targets = edge_targets(&state.config.cache_host_suffix, &rows);
+            for (kind, values) in [
+                ("hosts", &targets.hosts),
+                ("prefixes", &targets.prefixes),
+                ("files", &targets.files),
+            ] {
+                for chunk in values.chunks(100) {
+                    let body =
+                        Value::Object([(kind.to_owned(), json!(chunk))].into_iter().collect());
+                    request(transport, &body).await.map_err(|_| {
+                        EDGE_PURGING.store(false, std::sync::atomic::Ordering::Relaxed);
+                        provider_error()
+                    })?;
+                }
+            }
+        }
+        let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+        sqlx::query("DELETE FROM edge_invalidations WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let next: Option<f64> = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM min(not_before) - now())::float8 FROM edge_invalidations",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    EDGE_PURGING.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(next.map(|seconds| {
+        if rows.len() as i64 == EDGE_BATCH {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(seconds.max(0.0)).min(EDGE_IDLE)
+        }
+    }))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EdgeTargets {
+    hosts: Vec<String>,
+    prefixes: Vec<String>,
+    files: Vec<String>,
+}
+
+/// Map outbox rows to provider targets, dropping any already covered by a
+/// broader one. Names come from validated columns; anything else is skipped.
+fn edge_targets(
+    suffix: &str,
+    rows: &[(i64, String, Option<String>, Option<String>)],
+) -> EdgeTargets {
+    let host = |slug: &str| format!("{slug}.{suffix}");
+    let slug = |name: &str| cache::valid_name(name, cache::SLUG_MAX);
+    let name = |name: &str| cache::valid_name(name, cache::NAME_MAX);
+    let hosts: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .filter(|row| row.2.is_none() && slug(&row.1))
+        .map(|row| row.1.as_str())
+        .collect();
+    let caches: std::collections::BTreeSet<(&str, &str)> = rows
+        .iter()
+        .filter_map(|row| match (&row.2, &row.3) {
+            (Some(cache), None) if slug(&row.1) && name(cache) => {
+                Some((row.1.as_str(), cache.as_str()))
+            }
+            _ => None,
+        })
+        .filter(|(slug, _)| !hosts.contains(slug))
+        .collect();
+    let files: std::collections::BTreeSet<String> = rows
+        .iter()
+        .filter_map(|row| match (&row.2, &row.3) {
+            (Some(cache), Some(hash))
+                if slug(&row.1)
+                    && name(cache)
+                    && cache::nix32_hash(hash)
+                    && !hosts.contains(row.1.as_str())
+                    && !caches.contains(&(row.1.as_str(), cache.as_str())) =>
+            {
+                Some(format!("https://{}/{cache}/{hash}.narinfo", host(&row.1)))
+            }
+            _ => None,
+        })
+        .collect();
+    EdgeTargets {
+        hosts: hosts.into_iter().map(host).collect(),
+        prefixes: caches
+            .into_iter()
+            .map(|(slug, cache)| format!("{}/{cache}/", host(slug)))
+            .collect(),
+        files: files.into_iter().collect(),
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

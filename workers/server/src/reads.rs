@@ -22,6 +22,12 @@ use crate::{
 };
 
 pub(crate) const INFO: &str = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
+/// Edge lifetime of public organization-host metadata; purges usually end it sooner.
+const EDGE_TTL: &str = "max-age=3600";
+/// Marks the one response class the organization-host ingress lets the edge
+/// keep; it forces `no-store` on everything else.
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeCacheable;
 static ACCESS_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
 /// Stamp a publication the narinfo read found due. Readers skip this round
@@ -301,30 +307,49 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
     if cache.slug != slug {
         return Ok(missing(private));
     }
+    // A public cache's metadata on its organization host may stay at the edge
+    // for an hour: migration 0022's triggers purge every response whose
+    // publication, visibility, name, or signing changes. Browsers and Nix
+    // still see the origin Cache-Control.
+    let edge = !private && alias.is_some() && crate::cdn::edge_reads(&state);
+    let edge_cache = |mut response: Response| {
+        if edge && matches!(response.status(), StatusCode::OK | StatusCode::NOT_FOUND) {
+            response.extensions_mut().insert(EdgeCacheable);
+            response.headers_mut().insert(
+                "cloudflare-cdn-cache-control",
+                header::HeaderValue::from_static(EDGE_TTL),
+            );
+        }
+        response
+    };
     match nix_path {
-        NixPath::CacheInfo => Ok((
-            [
-                ("content-type", "text/x-nix-cache-info"),
-                (
-                    "cache-control",
-                    if private {
-                        "private, no-cache"
-                    } else {
-                        "public, max-age=3600"
-                    },
-                ),
-                ("content-length", &INFO.len().to_string()),
-            ],
-            INFO,
-        )
-            .into_response()),
+        NixPath::CacheInfo => Ok(edge_cache(
+            (
+                [
+                    ("content-type", "text/x-nix-cache-info"),
+                    (
+                        "cache-control",
+                        if private {
+                            "private, no-cache"
+                        } else {
+                            "public, max-age=3600"
+                        },
+                    ),
+                    ("content-length", &INFO.len().to_string()),
+                ],
+                INFO,
+            )
+                .into_response(),
+        )),
         NixPath::Narinfo(hash) => {
             let stamp_due = cache.stamp_due;
-            let response = scoped_narinfo(&state, &request, cache, &path, hash)?;
+            // Public NARs are served by the CDN; the org host only redirects there.
+            let to_cdn = edge && !state.config.public_cache_origin.is_empty();
+            let response = scoped_narinfo(&state, &request, cache, to_cdn, hash)?;
             if stamp_due && response.status().is_success() {
                 record_access(&state, id, hash);
             }
-            Ok(response)
+            Ok(edge_cache(response))
         }
         NixPath::Nar { .. } => {
             let Some(key) = key else {
@@ -376,6 +401,8 @@ async fn scoped_cache(
             b.file_hash AS "file_hash?",
             b.file_size AS "file_size?",
             b.compression AS "compression?",
+            CASE WHEN c.is_public THEN COALESCE(b.public_key, CASE WHEN b.r2_key NOT LIKE '%/objects/%'
+                THEN 'nar/' || b.file_hash || '/' || b.compression || '.nar' END) END AS "public_key?",
             (
                 p.last_accessed_at IS NULL
                 OR p.last_accessed_at < NOW() - INTERVAL '5 minutes'
@@ -543,6 +570,8 @@ struct ScopedCache {
     file_hash: Option<String>,
     file_size: Option<i64>,
     compression: Option<String>,
+    /// The public bucket key of the published NAR, for public caches only.
+    public_key: Option<String>,
     /// The publication's access stamp is missing or older than five minutes.
     stamp_due: bool,
 }
@@ -552,7 +581,7 @@ fn scoped_narinfo(
     state: &AppState,
     request: &axum::http::request::Parts,
     p: ScopedCache,
-    cache_path: &str,
+    to_cdn: bool,
     hash: &str,
 ) -> Result<Response, ApiError> {
     let private = !p.is_public;
@@ -614,9 +643,17 @@ fn scoped_narinfo(
         p.signing_public_key.as_deref(),
         p.signing_key_sealed.as_deref(),
     )?;
-    let body = signing::render_with_key(
-        cache_path,
-        true,
+    // Point Nix straight at the immutable public object: one request per NAR
+    // instead of an origin redirect followed by the CDN fetch.
+    let url = match p.public_key.filter(|_| to_cdn) {
+        Some(object) => format!(
+            "{}/{object}",
+            state.config.public_cache_origin.trim_end_matches('/')
+        ),
+        None => format!("nar/{}/{}.nar", nar.file_hash, nar.compression),
+    };
+    let body = signing::render_at(
+        &url,
         &nar,
         key.as_ref().map(|(name, key)| (name.as_str(), key)),
     )?;

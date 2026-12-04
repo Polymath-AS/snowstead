@@ -205,6 +205,10 @@ pub async fn serve_router(
             .tasks
             .spawn(crate::push_job_worker::run(worker_state, stopped));
     }
+    // Runs without a CDN too: the outbox still fills and must be retired.
+    state
+        .tasks
+        .spawn(cdn::run_edge(state.clone(), retry_stop.clone()));
     if state.cdn.is_some() {
         let retry_state = state.clone();
         let stopped = retry_stop.clone();
