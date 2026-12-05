@@ -68,7 +68,28 @@
         "crane": "crane",
         "nixpkgs": "nixpkgs",
         "nixpkgs-cli": "nixpkgs-cli",
-        "nixpkgs-host": "nixpkgs-host"
+        "nixpkgs-host": "nixpkgs-host",
+        "rust-overlay": "rust-overlay"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796466421,
+        "narHash": "sha256-INKS/ZtvjXLYYer6IiYuZWTOlThOO5mYU5YprZkA4jc=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "3c1261f35bbe790053bfd44c4878ff968f70842e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
       }
     }
   },

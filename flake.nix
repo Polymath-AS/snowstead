@@ -6,6 +6,10 @@
     # Keep the native CLI toolchain separate from the existing Worker tooling.
     nixpkgs-cli.url = "github:NixOS/nixpkgs/a7868a727837f3c09cee2ce0ca671c76b1589fed";
     crane.url = "github:ipetkov/crane";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     nixpkgs-host.url = "github:NixOS/nixpkgs/nixos-26.05";
   };
 
@@ -15,6 +19,7 @@
       nixpkgs,
       nixpkgs-cli,
       crane,
+      rust-overlay,
       nixpkgs-host,
     }:
     let
@@ -45,8 +50,12 @@
       packages = forAllSystems (
         host:
         let
-          pkgs = nixpkgs-cli.legacyPackages.${host.stdenv.hostPlatform.system};
-          craneLib = crane.mkLib pkgs;
+          pkgs = import nixpkgs-cli {
+            system = host.stdenv.hostPlatform.system;
+            overlays = [ rust-overlay.overlays.default ];
+          };
+          rustToolchain = pkgs.rust-bin.stable."1.100.0".default;
+          craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
         in
         rec {
           default = pkgs.callPackage ./nix/package.nix {
@@ -63,12 +72,28 @@
         }
       );
 
-      devShells = forAllSystems (pkgs: {
-        default = import ./nix/devShell.nix {
-          inherit pkgs;
-          cliPkgs = nixpkgs-cli.legacyPackages.${pkgs.stdenv.hostPlatform.system};
-        };
-      });
+      devShells = forAllSystems (
+        pkgs:
+        let
+          rustPkgs = import nixpkgs {
+            system = pkgs.stdenv.hostPlatform.system;
+            overlays = [ rust-overlay.overlays.default ];
+          };
+          rustToolchain = rustPkgs.rust-bin.stable."1.100.0".default.override {
+            extensions = [
+              "rust-src"
+              "rust-analyzer"
+              "clippy"
+              "rustfmt"
+            ];
+          };
+        in
+        {
+          default = import ./nix/devShell.nix {
+            inherit pkgs rustToolchain;
+          };
+        }
+      );
 
       checks = forAllSystems (
         pkgs:

@@ -1,7 +1,6 @@
 {
   lib,
   craneLib,
-  zig_0_17,
   pkg-config,
   zstd,
   cacert,
@@ -26,8 +25,6 @@ craneLib.buildPackage (
         && !(builtins.elem (baseNameOf path) [
           "node_modules"
           "target"
-          ".zig-cache"
-          "zig-out"
         ])
         && (
           builtins.elem top [
@@ -48,8 +45,6 @@ craneLib.buildPackage (
           || lib.hasPrefix "pkg/cache-types/" rel
           || rel == "pkg/protocol"
           || lib.hasPrefix "pkg/protocol/" rel
-          || rel == "pkg/snitch"
-          || lib.hasPrefix "pkg/snitch/" rel
         );
     };
 
@@ -60,16 +55,12 @@ craneLib.buildPackage (
     # Database contract tests run separately with scripts/with-postgres.sh.
     cargoTestExtraArgs = "--lib";
     nativeBuildInputs = [
-      zig_0_17
       pkg-config
     ];
     buildInputs = [ zstd ];
     SQLX_OFFLINE = "true";
     SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
     ZSTD_SYS_USE_PKG_CONFIG = "1";
-    dontUseZigBuild = true;
-    dontUseZigCheck = true;
-    dontUseZigInstall = true;
     meta.mainProgram = "snowstead-server";
   }
   // lib.optionalAttrs (builtins.elem "profiling" features) {

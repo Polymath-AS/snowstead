@@ -189,8 +189,8 @@ try {
     }
     assert.ok(report.futures.data.some(row => row.label === "uploads.advisory_lock_wait" && row.call_count > 0));
     assert.ok(report.streams.data.some(row => row.label === "reads.nar_body" && row.items_yielded > 0));
-    for (const label of ["native.verify.update", "archive.verify.decompress", "archive.verify.nar_hash", "Memory allocated per call"]) {
-      assert.ok(stderr.includes(label), `missing native measurement: ${label}`);
+    for (const label of ["snowstead_nix_archive::verify::Verifier::new_bounded", "snowstead_nix_archive::verify::Verifier::update", "snowstead_nix_archive::verify::Verifier::finish"]) {
+      assert.ok(functions.some(row => row.name === label && row.calls > 0), `missing timing: ${label}`);
     }
     for (const sentinel of [operator, token, fileHash, hash, "profile-content-sentinel", "profile-user-sentinel", "profile-private-sentinel"]) {
       assert.ok(!(reportText + stderr).includes(sentinel), "profiling output must not contain request data");

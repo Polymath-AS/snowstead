@@ -85,8 +85,7 @@ mod wire;
 
 pub use app::{AppState, router, serve, serve_router};
 
-/// Owns the process-wide native profiler. Create once, before native work,
-/// and drop only after requests and background jobs have drained.
+/// Profiling lifecycle guard (verification profiling is handled directly by `hotpath`).
 #[cfg(feature = "profiling")]
 pub struct NativeProfile {
     _private: (),
@@ -94,23 +93,9 @@ pub struct NativeProfile {
 
 #[cfg(feature = "profiling")]
 impl NativeProfile {
-    /// The caller must ensure there is only one active profiling session.
-    ///
     /// # Safety
-    /// No other session may be starting, finishing, or running native work
-    /// during construction. All native work must end before this is dropped.
+    /// Retained for API compatibility; profiling is managed by `hotpath`.
     pub unsafe fn start() -> Self {
-        // SAFETY: guaranteed by the caller. Select the same CPU-safe archive
-        // used by verification so its allocator and timing zones are tracked.
-        unsafe { (native::api().profile_start)() };
         Self { _private: () }
-    }
-}
-
-#[cfg(feature = "profiling")]
-impl Drop for NativeProfile {
-    fn drop(&mut self) {
-        // SAFETY: the owner drains native work before dropping this session.
-        unsafe { (native::api().profile_finish)() };
     }
 }

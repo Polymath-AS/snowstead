@@ -1,7 +1,6 @@
 {
   lib,
   craneLib,
-  zig_0_17,
   pkg-config,
   makeWrapper,
   zstd,
@@ -27,8 +26,6 @@ craneLib.buildPackage (
         && !(builtins.elem (baseNameOf path) [
           "node_modules"
           "target"
-          ".zig-cache"
-          "zig-out"
         ])
         && (
           builtins.elem top [
@@ -49,8 +46,6 @@ craneLib.buildPackage (
           || lib.hasPrefix "pkg/cache-types/" rel
           || rel == "pkg/protocol"
           || lib.hasPrefix "pkg/protocol/" rel
-          || rel == "pkg/snitch"
-          || lib.hasPrefix "pkg/snitch/" rel
         );
     };
 
@@ -59,7 +54,6 @@ craneLib.buildPackage (
       "--locked --package snowstead-cli" + lib.optionalString hotpath " --features profiling";
     doCheck = !hotpath;
     nativeBuildInputs = [
-      zig_0_17
       pkg-config
       makeWrapper
     ];
@@ -67,9 +61,6 @@ craneLib.buildPackage (
     nativeCheckInputs = [ nix ];
     SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
     ZSTD_SYS_USE_PKG_CONFIG = "1";
-    dontUseZigBuild = true;
-    dontUseZigCheck = true;
-    dontUseZigInstall = true;
 
     postInstall = ''
       wrapProgram $out/bin/snowstead --prefix PATH : ${lib.makeBinPath [ nix ]}

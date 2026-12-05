@@ -8,7 +8,7 @@ description = "Snowstead binary cache upload client"
 
 [features]
 default = []
-profiling = ["dep:hotpath"]
+profiling = ["dep:hotpath", "snowstead-nix-archive/profiling"]
 
 [[bin]]
 name = "snowstead"
@@ -36,14 +36,12 @@ reqwest = { workspace = true, features = ["rustls", "json", "stream"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 snowstead-cache-types = { path = "../../pkg/cache-types" }
+snowstead-nix-archive = { path = "../../pkg/nix-archive" }
 snowstead-protocol = { path = "../../pkg/protocol" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
-
-[build-dependencies]
-pkg-config.workspace = true
 
 [dev-dependencies]
 hegeltest.workspace = true

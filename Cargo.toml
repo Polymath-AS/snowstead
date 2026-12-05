@@ -1,10 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["apps/cli", "pkg/cache-types", "pkg/protocol", "workers/server"]
+members = ["apps/cli", "pkg/cache-types", "pkg/nix-archive", "pkg/protocol", "workers/server"]
 default-members = ["apps/cli"]
 
 [workspace.dependencies]
 aes-gcm = "0.11.1"
+allockit = { git = "https://github.com/uzaaft/allockit", rev = "d03290a4b2f1c354791bd93b890c3ee9472c8d03", features = ["arena-allocator", "buffer-first-allocator", "fixed-buffer-allocator", "page-allocator", "safe-allocator"] }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false }

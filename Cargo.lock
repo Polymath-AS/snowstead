@@ -59,6 +59,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "allockit"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+dependencies = [
+ "arena-allocator",
+ "atomic-fixed-buffer-allocator",
+ "buffer-first-allocator",
+ "failing-allocator",
+ "fixed-buffer-allocator",
+ "page-allocator",
+ "safe-allocator",
+ "smp-allocator",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -133,6 +148,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "arena-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+
+[[package]]
 name = "ascii"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -157,6 +177,11 @@ checksum = "f28d99ec8bfea296261ca1af174f24225171fea9664ba9003cbebee704810528"
 dependencies = [
  "num-traits",
 ]
+
+[[package]]
+name = "atomic-fixed-buffer-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
 
 [[package]]
 name = "atomic-waker"
@@ -401,6 +426,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "buffer-first-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+dependencies = [
+ "fixed-buffer-allocator",
 ]
 
 [[package]]
@@ -888,6 +921,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "failing-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -904,6 +942,11 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
+name = "fixed-buffer-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
 
 [[package]]
 name = "fixedbitset"
@@ -1908,6 +1951,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
+name = "page-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2576,6 +2627,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "safe-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2799,6 +2855,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "smp-allocator"
+version = "0.1.0"
+source = "git+https://github.com/uzaaft/allockit?rev=d03290a4b2f1c354791bd93b890c3ee9472c8d03#d03290a4b2f1c354791bd93b890c3ee9472c8d03"
+dependencies = [
+ "libc",
+ "page-allocator",
+]
+
+[[package]]
 name = "snowstead-cache-types"
 version = "0.1.0"
 dependencies = [
@@ -2821,18 +2886,31 @@ dependencies = [
  "hotpath",
  "indicatif",
  "libc",
- "pkg-config",
  "rand 0.10.3",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "snowstead-cache-types",
+ "snowstead-nix-archive",
  "snowstead-protocol",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zstd",
+]
+
+[[package]]
+name = "snowstead-nix-archive"
+version = "0.1.0"
+dependencies = [
+ "allockit",
+ "hotpath",
+ "libc",
+ "pkg-config",
+ "sha2 0.11.1",
+ "tempfile",
  "zstd",
 ]
 
@@ -2870,7 +2948,6 @@ dependencies = [
  "object_store",
  "opentelemetry",
  "opentelemetry_sdk",
- "pkg-config",
  "prost",
  "prost-types",
  "protoc-bin-vendored",
@@ -2879,6 +2956,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "snowstead-cache-types",
+ "snowstead-nix-archive",
  "snowstead-protocol",
  "sqlx",
  "subtle",

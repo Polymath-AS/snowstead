@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
         ])
         .build();
     // SAFETY: one session, outside the runtime: dropping the runtime also waits
-    // for cancelled requests' spawn_blocking verifiers before snitch finishes.
+    // for cancelled requests' spawn_blocking verifiers before profiling finishes.
     let _native = unsafe { snowstead_server::NativeProfile::start() };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // Instrumented handler futures exceed Tokio's default 2 MiB stack.

@@ -1,18 +1,14 @@
-{ pkgs, cliPkgs }:
+{ pkgs, rustToolchain }:
 
 pkgs.mkShell {
   ZSTD_SYS_USE_PKG_CONFIG = "1";
-  RUST_SRC_PATH = "${cliPkgs.rustPlatform.rustLibSrc}";
+  RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
   packages = [
     pkgs.nodejs_22
     pkgs.pnpm
-    pkgs.wrangler
-    cliPkgs.cargo
-    cliPkgs.rustc
-    cliPkgs.clippy
-    cliPkgs.rustfmt
-    cliPkgs.rust-analyzer
-    cliPkgs.zig_0_17
+    # Wrangler comes from the pnpm workspace (`pnpm exec wrangler`); the
+    # nixpkgs build is a 1.9 GB closure that cache.nixos.org often misses.
+    rustToolchain
     pkgs.pkg-config
     pkgs.zstd
     # The GOCACHEPROG helper and real compiler-client checks.

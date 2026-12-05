@@ -7,8 +7,8 @@ license-file = "../../LICENSE"
 
 [features]
 default = []
-# Compile-time only: normal builds do not link hotpath or activate snitch.
-profiling = ["dep:hotpath"]
+# Compile-time only: normal builds do not link hotpath.
+profiling = ["dep:hotpath", "snowstead-nix-archive/profiling"]
 # Vendor-neutral instrumentation for embedding applications.
 observability = [
     "dep:log",
@@ -45,6 +45,7 @@ reqwest = { workspace = true, features = ["rustls", "json", "query"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 snowstead-cache-types = { path = "../../pkg/cache-types" }
+snowstead-nix-archive = { path = "../../pkg/nix-archive" }
 snowstead-protocol = { path = "../../pkg/protocol" }
 sha2.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "macros", "migrate"] }
@@ -62,7 +63,6 @@ uuid = { workspace = true, features = ["v7"] }
 zeroize.workspace = true
 
 [build-dependencies]
-pkg-config.workspace = true
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
