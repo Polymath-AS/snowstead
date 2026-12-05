@@ -2,6 +2,10 @@
   pkgs,
   serverPackage,
   inventory,
+  binaryName ? "snowstead-server",
+  description ? "Snowstead cache service",
+  extraEnvironment ? { },
+  execStartPost ? null,
 }:
 let
   # nginx 1.30.7 fixes HTTP/2 flow control memory corruption (CVE-2026-123007)
@@ -91,23 +95,24 @@ let
     EOF
     exec ${nginx}/bin/nginx -e stderr -p "$RUNTIME_DIRECTORY/" -c "$RUNTIME_DIRECTORY/nginx.conf"
   '';
-  units = pkgs.runCommand "snowstead-units" { } ''
+  serverUnit = pkgs.runCommand "snowstead-server-unit" { } ''
     mkdir -p $out/lib/systemd/system
     cat > $out/lib/systemd/system/snowstead.service <<'EOF'
     [Unit]
-    Description=Snowstead cache service
+    Description=${description}
     Wants=network-online.target
     After=network-online.target
     StartLimitIntervalSec=60
     StartLimitBurst=5
 
     [Service]
-    ExecStart=${serverPackage}/bin/snowstead-server
+    ExecStart=${serverPackage}/bin/${binaryName}
+    ${pkgs.lib.optionalString (execStartPost != null) "ExecStartPost=${execStartPost}"}
     Environment=LISTEN_ADDR=127.0.0.1:8080
     Environment=DATABASE_MAX_CONNECTIONS=${toString inventory.databaseMaxConnections}
     ${pkgs.lib.concatStringsSep "\n" (
       pkgs.lib.mapAttrsToList (name: value: "Environment=${name}=${toString value}") (
-        inventory.resourceLimits or { }
+        (inventory.resourceLimits or { }) // extraEnvironment
       )
     )}
     Environment=PUBLIC_URL=https://${inventory.publicHostname}
@@ -150,6 +155,9 @@ let
     [Install]
     WantedBy=multi-user.target
     EOF
+  '';
+  proxyUnit = pkgs.runCommand "snowstead-proxy-unit" { } ''
+    mkdir -p $out/lib/systemd/system
     cat > $out/lib/systemd/system/snowstead-proxy.service <<'EOF'
     [Unit]
     Description=Snowstead origin TLS proxy
@@ -194,6 +202,13 @@ let
     WantedBy=multi-user.target
     EOF
   '';
+  units = pkgs.buildEnv {
+    name = "snowstead-units";
+    paths = [
+      serverUnit
+      proxyUnit
+    ];
+  };
   activate = pkgs.writeShellApplication {
     name = "snowstead-activate";
     runtimeInputs = [
@@ -230,12 +245,21 @@ let
       systemctl is-active --quiet snowstead-proxy.service
     '';
   };
+  bundle = pkgs.buildEnv {
+    name = "snowstead-service-bundle";
+    paths = [
+      serverPackage
+      units
+      activate
+    ];
+    passthru = {
+      inherit
+        serverUnit
+        proxyUnit
+        units
+        activate
+        ;
+    };
+  };
 in
-pkgs.buildEnv {
-  name = "snowstead-service-bundle";
-  paths = [
-    serverPackage
-    units
-    activate
-  ];
-}
+bundle
