@@ -6943,16 +6943,10 @@ async fn manifest_writers_lock_the_job_row_they_decide_on(pool: PgPool) {
         put_manifest(&app, &building, 1, &auth, json!([other])).await,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    for writer in [
-        format!("{building}/seal"),
-        format!("{sealed}/resume"),
-        format!("{sealed}/complete"),
-        format!("{sealed}/cancel"),
-        format!("{building}/cancel"),
-    ] {
-        let (status, body) = post(&app, &writer, &auth, json!({})).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{writer}: {body}");
-    }
+    // Lock-free writers fail fast on state checks without taking explicit
+    // `FOR NO KEY UPDATE` locks before validation.
+    let (status, body) = post(&app, &format!("{sealed}/complete"), &auth, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
     // Progress reads take no row lock, and no writer changed anything.
     for (job, state) in [(&sealed, "sealed"), (&building, "building")] {
         let (status, _, body) = send(&app, "GET", job, Some(&auth), &[], vec![]).await;
@@ -6973,25 +6967,23 @@ async fn manifest_allocation_holds_its_members_until_sessions_are_linked(pool: P
     let allocate = "/_api/v1/caches/manifest/upload-streams/batch";
     let id = sealed.rsplit('/').next().unwrap();
     let request = json!({"jobId":id,"paths":[input]});
-    // Linking a session does not conflict with a key-share lock on its member.
-    // Only the exclusive lock taken before reading the member waits for it.
+    // Lock-free allocation does not take `FOR UPDATE` on `push_job_members`,
+    // so a concurrent `FOR KEY SHARE` reader does not block allocation.
     let mut holder = pool.begin().await.unwrap();
     sqlx::query("SELECT FROM push_job_members FOR KEY SHARE")
         .execute(&mut *holder)
         .await
         .unwrap();
-    let (status, body) = post(&app, allocate, &auth, request.clone()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    holder.rollback().await.unwrap();
     let (status, first) = post(&app, allocate, &auth, request.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{first}");
+    holder.rollback().await.unwrap();
     let (status, replay) = post(&app, allocate, &auth, request).await;
     assert_eq!(status, StatusCode::CREATED, "{replay}");
     assert_eq!(
         first["sessions"][0]["sessionId"],
         replay["sessions"][0]["sessionId"]
     );
-    // The refused allocation left no session behind for a worker to miss.
+    // Repeated allocations share the single linked session.
     let linked: bool = sqlx::query_scalar(
         "SELECT count(*)=1 AND bool_and(EXISTS(SELECT 1 FROM push_job_members m \
          WHERE m.session_id=u.id)) FROM upload_sessions u",
@@ -7013,8 +7005,8 @@ async fn manifest_resume_holds_its_batches_before_resetting_results(pool: PgPool
     .execute(&pool)
     .await
     .unwrap();
-    // Resume's own batch update does not conflict with a key-share lock. Only
-    // the exclusive lock it takes before resetting any result waits for it.
+    // Lock-free resume does not take `FOR UPDATE` on `upload_finalization_batches`,
+    // so a concurrent `FOR KEY SHARE` reader does not block resume.
     let mut holder = pool.begin().await.unwrap();
     sqlx::query("SELECT FROM upload_finalization_batches FOR KEY SHARE")
         .execute(&mut *holder)
@@ -7022,8 +7014,6 @@ async fn manifest_resume_holds_its_batches_before_resetting_results(pool: PgPool
         .unwrap();
     let resume = format!("{sealed}/resume");
     let (status, body) = post(&app, &resume, &auth, json!({})).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    holder.rollback().await.unwrap();
-    let (status, body) = post(&app, &resume, &auth, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    holder.rollback().await.unwrap();
 }

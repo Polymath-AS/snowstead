@@ -173,28 +173,17 @@ struct History {
     created_at: DateTime<Utc>,
 }
 
-/// Signing keys are cache policy. Publication holds the cache row FOR KEY
-/// SHARE while it signs, so a key change takes the row exclusively: it waits
-/// for publications in flight, up to the lock timeout, and later ones sign
-/// with the new key.
-async fn current_for_update(
-    conn: &mut sqlx::PgConnection,
-    cache_id: i32,
-) -> Result<Current, ApiError> {
-    Ok(sqlx::query_as!(
-        Current,
-        r#"
-            SELECT
-                signing_key_name,
-                signing_public_key
-            FROM caches
-            WHERE id = $1
-            FOR UPDATE
-            "#,
-        cache_id
+async fn current_key(conn: &mut sqlx::PgConnection, cache_id: i32) -> Result<Current, ApiError> {
+    let (signing_key_name, signing_public_key): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT signing_key_name, signing_public_key FROM caches WHERE id = $1",
     )
+    .bind(cache_id)
     .fetch_one(conn)
-    .await?)
+    .await?;
+    Ok(Current {
+        signing_key_name,
+        signing_public_key,
+    })
 }
 
 async fn history(conn: &mut sqlx::PgConnection, cache_id: i32) -> Result<Vec<History>, ApiError> {
@@ -398,7 +387,7 @@ async fn create_key(
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "managed signing unavailable"))?
     };
     let mut tx = crate::db::begin(&state).await?;
-    let current = current_for_update(&mut tx, cache_id).await?;
+    let current = current_key(&mut tx, cache_id).await?;
     let mut made = false;
     if current.signing_key_name.as_deref() != Some(&key.signing_key_name)
         && key.signing_key_name != state.config.signing_key_name
@@ -453,7 +442,7 @@ async fn activate_key(
     let (body, _secret, custom) =
         mutation_body(&state, request, context.org.as_deref().unwrap()).await?;
     let mut tx = crate::db::begin(&state).await?;
-    let current = current_for_update(&mut tx, cache_id).await?;
+    let current = current_key(&mut tx, cache_id).await?;
     let rows = history(&mut tx, cache_id).await?;
     let target = rows
         .iter()
@@ -478,6 +467,7 @@ async fn activate_key(
             "custom signing keys are not allowed for this organization",
         ));
     }
+    let previous_public_key = current.signing_public_key.clone();
     let old = match current.signing_public_key {
         Some(p) => Some(p),
         None => shared_public_key(&state.config)?,
@@ -497,25 +487,42 @@ async fn activate_key(
             "confirm trustedPublicKeys includes all existing and staged public keys before activation",
         ));
     }
+    // Claim the cache's active signing key transition first via OCC on `caches`.
+    // Under READ COMMITTED, only one concurrent activator can match
+    // `previous_public_key`; all others update 0 rows and return 409 without
+    // touching `cache_signing_keys`.
+    let updated = sqlx::query(
+        "UPDATE caches \
+         SET signing_key_name = $1, signing_public_key = $2, signing_key_sealed = $3 \
+         WHERE id = $4 AND signing_public_key IS NOT DISTINCT FROM $5",
+    )
+    .bind(&target.signing_key_name)
+    .bind(&target.signing_public_key)
+    .bind(target.signing_key_sealed.as_deref())
+    .bind(cache_id)
+    .bind(previous_public_key.as_deref())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "concurrent signing key change; retry",
+        ));
+    }
     if let Some(old) = old
         && !rows.iter().any(|k| k.signing_public_key == old)
     {
-        sqlx::query!(
-            r#"
-            INSERT INTO cache_signing_keys (
-                id,
-                cache_id,
-                signing_key_name,
-                signing_public_key,
-                state
-            )
-            VALUES ($1, $2, $3, $4, 'retired')
-            "#,
-            uuid::Uuid::now_v7().to_string(),
-            cache_id,
-            old.split(':').next().unwrap_or(""),
-            &old
+        sqlx::query(
+            "INSERT INTO cache_signing_keys ( \
+                 id, cache_id, signing_key_name, signing_public_key, state \
+             ) VALUES ($1, $2, $3, $4, 'retired') \
+             ON CONFLICT DO NOTHING",
         )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(cache_id)
+        .bind(old.split(':').next().unwrap_or(""))
+        .bind(&old)
         .execute(&mut *tx)
         .await?;
     }
@@ -531,31 +538,16 @@ async fn activate_key(
     )
     .execute(&mut *tx)
     .await?;
-    sqlx::query!(
-        r#"
-        UPDATE cache_signing_keys
-        SET state = 'active'
-        WHERE id = $1
-        "#,
-        &id
+    let activated = sqlx::query(
+        "UPDATE cache_signing_keys SET state = 'active' WHERE id = $1 AND state = 'staged'",
     )
+    .bind(&id)
     .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        r#"
-        UPDATE caches
-        SET signing_key_name = $1,
-            signing_public_key = $2,
-            signing_key_sealed = $3
-        WHERE id = $4
-        "#,
-        &target.signing_key_name,
-        &target.signing_public_key,
-        target.signing_key_sealed.as_deref(),
-        cache_id
-    )
-    .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if activated == 0 {
+        return Err(ApiError::new(StatusCode::CONFLICT, "key is not staged"));
+    }
     tx.commit().await?;
     Ok(json_response(
         StatusCode::OK,

@@ -1012,37 +1012,15 @@ async fn put_org(
         label = "management.put_org_pool_begin"
     )
     .await?;
-    // Slug uniqueness spans slug and moving_from, not just either index.
-    // Serialize claims before taking the org row; protocol writers never
-    // acquire this namespace lock, so they cannot form a lock cycle. Creating
-    // an org always names a slug, so two creations never run at once.
-    if raw.get("slug").is_some() {
-        crate::profile_future!(
-            crate::db::advisory_lock(&mut tx, "org-slugs"),
-            label = "management.slug_namespace_lock_wait"
-        )
-        .await?;
-    }
-    // Compare the version on the locked row, so the comparison and the write
-    // see the same row. Stale registrations cannot change slugs either; equal
-    // versions are safe transport retries. Every reader that depends on this
-    // row's policy shares it, so the lock also waits for uploads, publications,
-    // and cache changes decided under the old policy.
-    let current = sqlx::query!(
-        r#"
-        SELECT
-            slug,
-            moving_from,
-            limits_version
-        FROM orgs
-        WHERE id = $1
-        FOR UPDATE
-        "#,
-        id
+    // Slug uniqueness across both `slug` and `moving_from` is enforced lock-free
+    // by `org_slug_claims` (unique primary key maintained by trigger on `orgs`).
+    let current: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT slug, moving_from, limits_version FROM orgs WHERE id = $1",
     )
+    .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(stored) = current.as_ref().and_then(|o| o.limits_version) {
+    if let Some(stored) = current.as_ref().and_then(|o| o.2) {
         if version.is_some_and(|incoming| incoming <= stored) {
             tx.commit().await?;
             return org_response(state, id, None, false).await;
@@ -1059,7 +1037,7 @@ async fn put_org(
     if current.is_none() {
         limits(&context.principal)?;
     }
-    let mut slug = current.as_ref().map(|o| o.slug.clone());
+    let mut slug = current.as_ref().map(|o| o.0.clone());
     if let Some(wanted) = raw.get("slug")
         && Some(wanted) != slug.as_ref().map(|s| json!(s)).as_ref()
     {
@@ -1090,7 +1068,7 @@ async fn put_org(
                 format!("{wanted} is taken"),
             ));
         }
-        if current.as_ref().is_some_and(|o| o.moving_from.is_some()) {
+        if current.as_ref().is_some_and(|o| o.1.is_some()) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "the last slug change is still moving the org's caches; finish it with POST /move first",
@@ -1099,8 +1077,8 @@ async fn put_org(
         slug = Some(wanted.into());
     }
     let slug = slug.ok_or_else(|| bad("slug is needed to create an org"))?;
-    let mut moving = current.as_ref().and_then(|o| o.moving_from.clone());
-    if current.as_ref().is_some_and(|old| old.slug != slug) {
+    let mut moving = current.as_ref().and_then(|o| o.1.clone());
+    if current.as_ref().is_some_and(|old| old.0 != slug) {
         let has_caches: bool = sqlx::query_scalar!(
             r#"
             SELECT EXISTS (
@@ -1114,7 +1092,7 @@ async fn put_org(
         .fetch_one(&mut *tx)
         .await?;
         if has_caches {
-            moving = current.as_ref().map(|o| o.slug.clone());
+            moving = current.as_ref().map(|o| o.0.clone());
         }
         let names = sqlx::query_scalar!(
             r#"
@@ -1137,7 +1115,7 @@ async fn put_org(
             set_cache_info(&mut tx, &path(&slug, &name)).await?;
         }
     }
-    sqlx::query!(
+    if let Err(err) = sqlx::query!(
         r#"
         INSERT INTO orgs (
             id,
@@ -1164,7 +1142,19 @@ async fn put_org(
         raw.get("customSigningKeys").and_then(Value::as_bool)
     )
     .execute(&mut *tx)
-    .await?;
+    .await
+    {
+        if err
+            .as_database_error()
+            .is_some_and(|db_err| db_err.code().as_deref() == Some("23505"))
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("{slug} is taken"),
+            ));
+        }
+        return Err(err.into());
+    }
     if let Some(version) = version {
         // A new org has no row to lock above, so two registrations can both
         // reach this write. The older one loses here, along with its policy.
@@ -1249,41 +1239,20 @@ async fn create_cache(
         label = "management.create_cache_pool_begin"
     )
     .await?;
-    let policy = sqlx::query!(
-        r#"
-        SELECT
-            slug,
-            private_caches
-        FROM orgs
-        WHERE id = $1
-        FOR SHARE NOWAIT
-        "#,
-        id
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    let policy =
+    let policy: Option<(String, bool)> =
+        sqlx::query_as("SELECT slug, private_caches FROM orgs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (slug, allowed) =
         policy.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no org {id}")))?;
-    let slug = policy.slug;
-    let allowed = policy.private_caches;
-    let existing = sqlx::query!(
-        r#"
-        SELECT
-            id,
-            is_public,
-            retention_days,
-            created_at
-        FROM caches
-        WHERE org_id = $1
-            AND name = $2
-        FOR UPDATE
-        "#,
-        id,
-        name
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    let old_protocols: Vec<Protocol> = if let Some(c) = &existing {
+    let existing: Option<(i32, bool)> =
+        sqlx::query_as("SELECT id, is_public FROM caches WHERE org_id = $1 AND name = $2")
+            .bind(id)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let old_protocols: Vec<Protocol> = if let Some((cache_id, _)) = &existing {
         sqlx::query_scalar!(
             r#"
             SELECT protocol
@@ -1291,7 +1260,7 @@ async fn create_cache(
             WHERE cache_id = $1
             ORDER BY protocol DESC
             "#,
-            c.id
+            cache_id
         )
         .fetch_all(&mut *tx)
         .await?
@@ -1319,17 +1288,15 @@ async fn create_cache(
             "cache signing requires SIGNING_MASTER_KEY",
         ));
     }
-    if private == Some(true) && !allowed && existing.as_ref().is_none_or(|c| c.is_public) {
+    if private == Some(true) && !allowed && existing.as_ref().is_none_or(|c| c.1) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "this org does not allow private caches: its private caches keep serving their paths, but take no pushes, and no new ones can be made",
         ));
     }
-    let changing = existing
-        .as_ref()
-        .is_some_and(|c| private == Some(c.is_public));
+    let changing = existing.as_ref().is_some_and(|c| private == Some(c.1));
     if changing {
-        let cache = existing.as_ref().unwrap().id;
+        let cache = existing.as_ref().unwrap().0;
         let present = sqlx::query!(
             r#"
             SELECT
@@ -1382,8 +1349,8 @@ async fn create_cache(
         }
     }
     let created = existing.is_none();
-    let cache: i32 = if let Some(c) = &existing {
-        c.id
+    let cache: i32 = if let Some((cache_id, _)) = &existing {
+        *cache_id
     } else {
         sqlx::query_scalar!(
             r#"
@@ -1502,28 +1469,26 @@ async fn create_cache(
     )
     .execute(&mut *tx)
     .await?;
-    let updated = sqlx::query!(
-        r#"
-        UPDATE caches
-        SET is_public = COALESCE($2, is_public),
-            retention_days = CASE WHEN $3 THEN $4 ELSE retention_days END
-        WHERE id = $1
-        RETURNING is_public,
-            retention_days,
-            created_at
-        "#,
-        cache,
-        private.map(|p| !p),
-        retention.is_some(),
-        retention.and_then(integer).map(|n| n as i32)
+    let updated: Option<(bool, Option<i32>, DateTime<Utc>)> = sqlx::query_as(
+        "UPDATE caches \
+         SET is_public = COALESCE($2, is_public), \
+             retention_days = CASE WHEN $3 THEN $4 ELSE retention_days END \
+         WHERE id = $1 \
+             AND ($2 IS NULL OR is_public = $2 OR NOT EXISTS (SELECT 1 FROM published_paths WHERE cache_id = id)) \
+         RETURNING is_public, retention_days, created_at",
     )
-    .fetch_one(&mut *tx)
+    .bind(cache)
+    .bind(private.map(|p| !p))
+    .bind(retention.is_some())
+    .bind(retention.and_then(integer).map(|n| n as i32))
+    .fetch_optional(&mut *tx)
     .await?;
-    let (public, days, at) = (
-        updated.is_public,
-        updated.retention_days,
-        updated.created_at,
-    );
+    let (public, days, at) = updated.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "only a cache without published paths can change visibility",
+        )
+    })?;
     set_cache_info(&mut tx, &path(&slug, name)).await?;
     tx.commit().await?;
     if protocols.contains(&Protocol::Bazel) {
@@ -1598,17 +1563,10 @@ async fn move_slug(
         label = "management.move_slug_pool_begin"
     )
     .await?;
-    let moving: Option<String> = sqlx::query_scalar!(
-        r#"
-        SELECT moving_from
-        FROM orgs
-        WHERE id = $1
-        FOR UPDATE
-        "#,
-        id
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let moving: Option<String> = sqlx::query_scalar("SELECT moving_from FROM orgs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     let Some(from) = moving else {
         return Ok(ok(json!({"done":true})));
     };
@@ -1627,16 +1585,11 @@ async fn move_slug(
     for name in names {
         set_cache_info(&mut tx, &path(&from, &name)).await?;
     }
-    sqlx::query!(
-        r#"
-            UPDATE orgs
-            SET moving_from = NULL
-            WHERE id = $1
-            "#,
-        id
-    )
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE orgs SET moving_from = NULL WHERE id = $1 AND moving_from = $2")
+        .bind(id)
+        .bind(&from)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(ok(json!({"done":true})))
 }

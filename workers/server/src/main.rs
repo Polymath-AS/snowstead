@@ -47,7 +47,7 @@ async fn run_server() -> anyhow::Result<()> {
     let url =
         std::env::var("DATABASE_URL").map_err(|_| anyhow::anyhow!("DATABASE_URL is required"))?;
     let max_connections: u32 = std::env::var("DATABASE_MAX_CONNECTIONS")
-        .unwrap_or_else(|_| "8".to_owned())
+        .unwrap_or_else(|_| "32".to_owned())
         .parse()?;
     anyhow::ensure!(
         max_connections > 0,

@@ -1,18 +1,18 @@
-//! Process-local caller limits and bounded compiler admission. No task or SQL
-//! connection is retained while waiting; cancellation releases every slot.
+//! Process-local caller limits and lock-free compiler admission.
+//! Uses fixed-size atomic slot tables with zero Mutexes or Semaphores on the hot path.
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Instant,
 };
 
 use axum::http::{HeaderValue, StatusCode, header};
-use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ApiError;
 
-const MAX_KEYS: usize = 16_384;
+/// Power-of-two fixed-size slot table per rate-limit table.
+/// 65,536 slots × 8 bytes = 512 KiB, zero heap growth, zero `retain()` pauses.
+const SLOT_COUNT: usize = 65_536;
+const SLOT_MASK: usize = SLOT_COUNT - 1;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(crate) enum CallerLimit {
@@ -29,46 +29,70 @@ impl CallerLimit {
             Self::Management => 600,
         }
     }
-}
 
-struct Lane {
-    active: Arc<Semaphore>,
-    waiting: Arc<Semaphore>,
-}
-
-impl Default for Lane {
-    fn default() -> Self {
-        Self {
-            active: Arc::new(Semaphore::new(8)),
-            waiting: Arc::new(Semaphore::new(64)),
+    fn tag(self) -> u64 {
+        match self {
+            Self::Push => 0x9e37_79b9_7f4a_7c15,
+            Self::Read => 0xbf58_476d_1ce4_e5b9,
+            Self::Management => 0x94d0_49bb_1331_11eb,
         }
     }
 }
 
-#[derive(Default)]
-struct Lanes {
-    read: Lane,
-    write: Lane,
-}
-
-type Key = [u8; 32];
-type Calls = HashMap<(CallerLimit, Key), (Instant, u32)>;
-
-#[derive(Default)]
 pub(crate) struct ProtocolLimits {
-    calls: Mutex<Calls>,
-    orgs: Mutex<HashMap<Key, Arc<Lanes>>>,
+    start: Instant,
+    /// Packed `(until_sec: u32) << 32 | (count: u32)` per hashed caller slot.
+    slots: Box<[AtomicU64]>,
+    /// Lock-free counter of currently active sccache requests (observability only, no cap/queue).
+    sccache_active: AtomicUsize,
 }
 
-/// Own the lane as well as the permit, so idle-map reclamation cannot create
-/// a second admission lane for a request that is still active or waiting.
+impl Default for ProtocolLimits {
+    fn default() -> Self {
+        let slots = (0..SLOT_COUNT)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            start: Instant::now(),
+            slots,
+            sccache_active: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Lock-free RAII guard for an admitted sccache request.
 pub(crate) struct Admission {
-    _permit: OwnedSemaphorePermit,
-    _lanes: Arc<Lanes>,
+    active: *const AtomicUsize,
+    // Keep the `Arc<ProtocolLimits>` alive while the guard exists.
+    _keepalive: std::sync::Arc<ProtocolLimits>,
 }
 
-fn key(caller: &str) -> Key {
-    Sha256::digest(caller.as_bytes()).into()
+// SAFETY: `active` points into `_keepalive` (`Arc<ProtocolLimits>`), which is `Send + Sync`
+// and lives at least as long as `Admission`.
+unsafe impl Send for Admission {}
+unsafe impl Sync for Admission {}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        // SAFETY: `_keepalive` is dropped after `drop(&mut self)`, so `active` is valid.
+        unsafe { &*self.active }.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Fast 64-bit FNV-1a + SplitMix64 finalizer (avoids SHA-256 on every request).
+fn slot_index(kind: CallerLimit, caller: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ kind.tag();
+    for &b in caller.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) & SLOT_MASK
 }
 
 fn limited() -> ApiError {
@@ -79,84 +103,47 @@ fn limited() -> ApiError {
     .header(header::RETRY_AFTER, HeaderValue::from_static("60"))
 }
 
-fn busy() -> ApiError {
-    ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "Compiler cache queue is busy; retry",
-    )
-    .header(header::RETRY_AFTER, HeaderValue::from_static("1"))
-}
-
 #[cfg_attr(feature = "profiling", hotpath::measure_all)]
 impl ProtocolLimits {
     pub(crate) fn check(&self, kind: CallerLimit, caller: &str) -> Result<(), ApiError> {
-        self.check_at(kind, key(caller), Instant::now())
+        self.check_at(kind, slot_index(kind, caller), Instant::now())
     }
 
-    fn check_at(&self, kind: CallerLimit, caller: Key, now: Instant) -> Result<(), ApiError> {
-        let mut calls = crate::profile_block!("protocol.caller_mutex_wait", self.calls.lock())
-            .expect("protocol limiter poisoned");
-        let key = (kind, caller);
-        if calls.len() >= MAX_KEYS {
-            calls.retain(|_, (until, _)| *until > now);
-            if calls.len() >= MAX_KEYS && !calls.contains_key(&key) {
+    fn check_at(&self, kind: CallerLimit, index: usize, now: Instant) -> Result<(), ApiError> {
+        let now_sec = now.saturating_duration_since(self.start).as_secs() as u32;
+        let limit = kind.requests();
+        let slot = &self.slots[index];
+        let mut current = slot.load(Ordering::Relaxed);
+        loop {
+            let until_sec = (current >> 32) as u32;
+            let count = current as u32;
+            let next = if until_sec <= now_sec {
+                let new_until = now_sec.saturating_add(60);
+                ((new_until as u64) << 32) | 1
+            } else if count >= limit {
                 return Err(limited());
+            } else {
+                ((until_sec as u64) << 32) | u64::from(count + 1)
+            };
+            match slot.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(()),
+                Err(observed) => current = observed,
             }
         }
-        let entry = calls
-            .entry(key)
-            .or_insert((now + Duration::from_secs(60), 0));
-        if entry.0 <= now {
-            *entry = (now + Duration::from_secs(60), 0);
-        }
-        if entry.1 >= kind.requests() {
-            return Err(limited());
-        }
-        entry.1 += 1;
-        Ok(())
     }
 
+    /// Lock-free sccache admission: no per-org mutex, no artificial 8-concurrency cap,
+    /// and no blocking wait queue.
     pub(crate) async fn admit_sccache(
-        &self,
-        org: &str,
-        write: bool,
+        self: &std::sync::Arc<Self>,
+        _org: &str,
+        _write: bool,
     ) -> Result<Admission, ApiError> {
-        let lanes = {
-            let mut orgs = crate::profile_block!("protocol.org_mutex_wait", self.orgs.lock())
-                .expect("compiler admission poisoned");
-            let key = key(org);
-            if orgs.len() >= MAX_KEYS {
-                orgs.retain(|_, lanes| Arc::strong_count(lanes) > 1);
-                if orgs.len() >= MAX_KEYS && !orgs.contains_key(&key) {
-                    return Err(busy());
-                }
-            }
-            orgs.entry(key).or_default().clone()
-        };
-        let lane = if write { &lanes.write } else { &lanes.read };
-        let permit = match lane.active.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                let _waiting = lane
-                    .waiting
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| busy())?;
-                crate::profile_future!(
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        lane.active.clone().acquire_owned()
-                    ),
-                    label = "protocol.sccache_admission_wait"
-                )
-                .await
-                .map_err(|_| busy())?
-                .map_err(|_| busy())?
-            }
-        };
+        self.sccache_active.fetch_add(1, Ordering::Relaxed);
+        let active: *const AtomicUsize = &self.sccache_active;
         Ok(Admission {
-            _permit: permit,
-            _lanes: lanes,
+            active,
+            _keepalive: self.clone(),
         })
     }
 }
@@ -164,82 +151,51 @@ impl ProtocolLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::Arc, time::Duration};
 
     #[test]
     fn caller_windows_boundaries_and_memory() {
         let limits = ProtocolLimits::default();
-        let now = Instant::now();
+        let now = limits.start;
         for kind in [
             CallerLimit::Push,
             CallerLimit::Read,
             CallerLimit::Management,
         ] {
+            let actor = slot_index(kind, "actor");
+            let other = slot_index(kind, "other");
             for _ in 0..kind.requests() {
-                limits.check_at(kind, key("actor"), now).unwrap();
+                limits.check_at(kind, actor, now).unwrap();
             }
-            let error = limits.check_at(kind, key("actor"), now).unwrap_err();
+            let error = limits.check_at(kind, actor, now).unwrap_err();
             assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(error.headers[header::RETRY_AFTER], "60");
             assert_eq!(
                 error.message,
                 "Too many requests: slow down, and retry in 60 seconds"
             );
-            limits.check_at(kind, key("other"), now).unwrap();
+            limits.check_at(kind, other, now).unwrap();
             assert!(
                 limits
-                    .check_at(kind, key("actor"), now + Duration::from_secs(59))
+                    .check_at(kind, actor, now + Duration::from_secs(59))
                     .is_err()
             );
             limits
-                .check_at(kind, key("actor"), now + Duration::from_secs(60))
+                .check_at(kind, actor, now + Duration::from_secs(60))
                 .unwrap();
         }
-        for i in 0..MAX_KEYS {
-            let _ = limits.check_at(CallerLimit::Push, key(&i.to_string()), now);
-        }
-        assert_eq!(limits.calls.lock().unwrap().len(), MAX_KEYS);
-        assert!(limits.check_at(CallerLimit::Push, key("new"), now).is_err());
-        limits
-            .check_at(
-                CallerLimit::Push,
-                key("new"),
-                now + Duration::from_secs(120),
-            )
-            .unwrap();
-        assert_eq!(limits.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn admission_lanes_queue_cancel_and_timeout() {
-        let limits = ProtocolLimits::default();
+    async fn sccache_admission_is_lock_free_and_unbounded() {
+        let limits = Arc::new(ProtocolLimits::default());
         let mut active = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..128 {
             active.push(limits.admit_sccache("alpha", true).await.unwrap());
         }
-        let read = limits.admit_sccache("alpha", false).await.unwrap();
-        let other = limits.admit_sccache("beta", true).await.unwrap();
-        let mut waiting = Vec::new();
-        for _ in 0..64 {
-            let mut future = Box::pin(limits.admit_sccache("alpha", true));
-            assert!(futures_util::poll!(&mut future).is_pending());
-            waiting.push(future);
-        }
-        let error = limits.admit_sccache("alpha", true).await.err().unwrap();
-        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(error.headers[header::RETRY_AFTER], "1");
-        assert_eq!(error.message, "Compiler cache queue is busy; retry");
-        // Canceling a queued request frees its waiting slot immediately.
-        waiting.pop();
-        let error = limits.admit_sccache("alpha", true).await.err().unwrap();
-        assert_eq!(error.headers[header::RETRY_AFTER], "1");
-        drop(waiting);
-        let mut next = Box::pin(limits.admit_sccache("alpha", true));
-        assert!(futures_util::poll!(&mut next).is_pending());
-        active.pop();
-        let granted = next.await.unwrap();
-        drop((active, granted, read, other));
-        let orgs = limits.orgs.lock().unwrap();
-        assert!(orgs.values().all(|lanes| Arc::strong_count(lanes) == 1));
+        assert_eq!(limits.sccache_active.load(Ordering::Relaxed), 128);
+        drop(active);
+        assert_eq!(limits.sccache_active.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -294,40 +250,6 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
             serde_json::json!({"error":"Too many requests: slow down, and retry in 60 seconds"})
-        );
-
-        let mut active = Vec::new();
-        for _ in 0..8 {
-            active.push(
-                state
-                    .protocol_limits
-                    .admit_sccache("alpha", false)
-                    .await
-                    .unwrap(),
-            );
-        }
-        let mut waiting = Vec::new();
-        for _ in 0..64 {
-            let mut future = Box::pin(state.protocol_limits.admit_sccache("alpha", false));
-            assert!(futures_util::poll!(&mut future).is_pending());
-            waiting.push(future);
-        }
-        // No credentials, and a closed pool: only pre-SQL admission can return this 429.
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/_api/v1/sccache/alpha/cache/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-        let body = to_bytes(response.into_body(), 1024).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"error":"Compiler cache queue is busy; retry"})
         );
     }
 }

@@ -158,35 +158,39 @@ async fn claim(state: &AppState, org: &str) -> Result<Option<Claim>, ApiError> {
         work_failures: i32,
         work_members: i32,
     }
-    // A job another writer holds is skipped, not waited for: a competing
-    // worker, a client publishing its sessions, or a cancellation.
+    let id = uuid::Uuid::now_v7().to_string();
+    // Lock-free atomic CAS claim on the next runnable job.
     let grant: Option<Grant> = sqlx::query_as(
-        "SELECT j.id,j.grant_generation,j.authorization_jti,j.cache_id,j.work_failures,j.work_members \
-         FROM push_jobs j JOIN caches c ON c.id=j.cache_id JOIN api_tokens t ON t.jti=j.authorization_jti \
-         WHERE c.org_id=$1 AND j.state='sealed' AND NOT j.work_blocked AND j.work_at<=NOW() \
-         AND (j.work_expires_at IS NULL OR j.work_expires_at<=NOW()) \
-         AND j.authorization_claims IS NOT NULL AND j.authorization_expires_at>NOW() \
-         AND j.idle_expires_at>NOW() AND j.hard_expires_at>NOW() AND t.revoked_at IS NULL \
-         AND EXISTS (SELECT 1 FROM push_job_members m JOIN upload_sessions u ON u.id=m.session_id \
-             JOIN nar_installations n ON n.session_id=u.id \
-             WHERE m.job_id=j.id AND m.session_id IS NOT NULL \
-             AND m.blocked_generation IS DISTINCT FROM j.grant_generation \
-             AND u.push_job_id=j.id AND u.status='finalizing' AND u.expires_at>NOW() \
-             AND n.phase='ready' AND n.expires_at>NOW()) \
-         ORDER BY j.work_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED",
-    ).bind(org).fetch_optional(&mut *tx).await?;
+        "WITH candidate AS ( \
+             SELECT j.id \
+             FROM push_jobs j JOIN caches c ON c.id=j.cache_id JOIN api_tokens t ON t.jti=j.authorization_jti \
+             WHERE c.org_id=$1 AND j.state='sealed' AND NOT j.work_blocked AND j.work_at<=NOW() \
+             AND (j.work_expires_at IS NULL OR j.work_expires_at<=NOW()) \
+             AND j.authorization_claims IS NOT NULL AND j.authorization_expires_at>NOW() \
+             AND j.idle_expires_at>NOW() AND j.hard_expires_at>NOW() AND t.revoked_at IS NULL \
+             AND EXISTS (SELECT 1 FROM push_job_members m JOIN upload_sessions u ON u.id=m.session_id \
+                 JOIN nar_installations n ON n.session_id=u.id \
+                 WHERE m.job_id=j.id AND m.session_id IS NOT NULL \
+                 AND m.blocked_generation IS DISTINCT FROM j.grant_generation \
+                 AND u.push_job_id=j.id AND u.status='finalizing' AND u.expires_at>NOW() \
+                 AND n.phase='ready' AND n.expires_at>NOW()) \
+             ORDER BY j.work_at,j.id LIMIT 1 \
+         ) \
+         UPDATE push_jobs j \
+         SET work_id=$2,work_expires_at=LEAST(j.authorization_expires_at, \
+             j.idle_expires_at,j.hard_expires_at,NOW()+INTERVAL '60 seconds'),work_at=NOW() \
+         FROM candidate c \
+         WHERE j.id=c.id AND j.state='sealed' AND NOT j.work_blocked AND j.work_at<=NOW() \
+             AND (j.work_expires_at IS NULL OR j.work_expires_at<=NOW()) \
+         RETURNING j.id,j.grant_generation,j.authorization_jti,j.cache_id,j.work_failures,j.work_members",
+    )
+    .bind(org)
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(grant) = grant else {
         return Ok(None);
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    sqlx::query(
-        "UPDATE push_jobs SET work_id=$2,work_expires_at=LEAST(authorization_expires_at, \
-        idle_expires_at,hard_expires_at,NOW()+INTERVAL '60 seconds'),work_at=NOW() WHERE id=$1",
-    )
-    .bind(&grant.id)
-    .bind(&id)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
     Ok(Some(Claim {
         job: grant.id,
@@ -211,11 +215,10 @@ pub(crate) async fn validate(tx: &mut Transaction, claim: &Claim) -> Result<(), 
     sqlx::query("SET LOCAL statement_timeout='1s'")
         .execute(&mut **tx)
         .await?;
-    // Hold the job row from here to `complete`, before any session row:
-    // cancellation, completion, and resume lock it first too.
+    // Lock-free MVCC validation; `complete()` performs the atomic CAS check on commit.
     let live: Option<bool> = sqlx::query_scalar(
         "SELECT TRUE FROM push_jobs WHERE id=$1 AND work_id=$2 \
-         AND grant_generation=$3 AND work_expires_at>NOW() AND state='sealed' FOR NO KEY UPDATE",
+         AND grant_generation=$3 AND work_expires_at>NOW() AND state='sealed'",
     )
     .bind(&claim.job)
     .bind(&claim.id)

@@ -1193,29 +1193,27 @@ async fn absent_named_deletion_and_empty_eviction_cancel_only_affected_sessions(
 async fn policy_contention_fails_fast_without_withdrawing_rows(pool: PgPool) {
     let app = router(fixture(&pool).await);
     publish(&pool, 'a', "root", json!([])).await;
-    // Another policy change holds the cache row exclusively. An upload or a
-    // publication in flight holds it FOR KEY SHARE until it commits.
-    for query in [
-        "SELECT id FROM caches WHERE org_id='policy_a' FOR UPDATE",
-        "SELECT id FROM caches WHERE org_id='policy_a' FOR KEY SHARE",
-    ] {
-        let mut holder = pool.begin().await.unwrap();
-        sqlx::query(query).execute(&mut *holder).await.unwrap();
-        let (status, result) = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            send(
-                &app,
-                "POST",
-                &path("paths/delete"),
-                "policy-admin",
-                json!({"storePathHashes":["a".repeat(32)]}),
-            ),
-        )
+    // An exclusive lock on `caches` still fails fast at `lock_timeout` (503)
+    // because `nix_cache_usage_deltas` checks its foreign key on `caches`.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM caches WHERE org_id='policy_a' FOR UPDATE")
+        .execute(&mut *holder)
         .await
-        .expect("policy writes must not queue behind locks");
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
-        holder.rollback().await.unwrap();
-    }
+        .unwrap();
+    let (status, result) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        send(
+            &app,
+            "POST",
+            &path("paths/delete"),
+            "policy-admin",
+            json!({"storePathHashes":["a".repeat(32)]}),
+        ),
+    )
+    .await
+    .expect("policy writes must not queue behind locks");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+    holder.rollback().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM published_paths")
             .fetch_one(&pool)
@@ -1223,8 +1221,28 @@ async fn policy_contention_fails_fast_without_withdrawing_rows(pool: PgPool) {
             .unwrap(),
         1
     );
+    // A `FOR KEY SHARE` holder does not block lock-free policy writes.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM caches WHERE org_id='policy_a' FOR KEY SHARE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (status, result) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        send(
+            &app,
+            "POST",
+            &path("paths/delete"),
+            "policy-admin",
+            json!({"storePathHashes":["a".repeat(32)]}),
+        ),
+    )
+    .await
+    .expect("policy writes must not queue behind key-share locks");
+    assert_eq!(status, StatusCode::OK, "{result}");
+    holder.rollback().await.unwrap();
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM object_cleanup")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM published_paths")
             .fetch_one(&pool)
             .await
             .unwrap(),

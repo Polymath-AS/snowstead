@@ -61,34 +61,59 @@ pub async fn rebaseline(pool: &PgPool) -> Result<()> {
     migrate(pool, true).await
 }
 
+fn is_concurrent_ddl_race(err: &anyhow::Error) -> bool {
+    let code = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        .and_then(|e| e.as_database_error())
+        .and_then(|db| db.code());
+    matches!(
+        code.as_deref(),
+        Some("23505" | "42P07" | "42701" | "42710" | "42723" | "42P01" | "40001" | "40P01" | "XX000")
+    )
+}
+
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 async fn migrate(pool: &PgPool, rebaseline: bool) -> Result<()> {
-    // Session locks require a pinned connection. Close it even on cancellation,
-    // rather than returning a possibly locked session to the pool.
+    // Migrations run without advisory or table locks. If multiple runners start
+    // concurrently, benign DDL/catalog races roll back cleanly and retry until
+    // the converged migration ledger is observed.
+    const MAX_ATTEMPTS: usize = 12;
     let mut conn =
         crate::profile_future!(pool.acquire(), label = "migrations.pool_acquire").await?;
     conn.close_on_drop();
     let result = async {
-        crate::profile_future!(conn.lock(), label = "migrations.advisory_lock_wait").await?;
-        if rebaseline {
-            baseline(&mut conn).await?;
+        for attempt in 0..MAX_ATTEMPTS {
+            let step: Result<()> = async {
+                if rebaseline {
+                    baseline(&mut conn).await?;
+                }
+                conn.ensure_migrations_table(&MIGRATOR.table_name).await?;
+                let applied = validate_sqlx(&mut conn).await?;
+                ensure!(
+                    !drizzle_exists(&mut conn).await? || applied > 0,
+                    "Drizzle ledger found without a SQLx baseline; upgrade with the pre-baseline release first"
+                );
+                for migration in MIGRATOR.iter().skip(applied) {
+                    conn.apply(&MIGRATOR.table_name, migration).await?;
+                }
+                Ok(())
+            }
+            .await;
+            match step {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt + 1 < MAX_ATTEMPTS && is_concurrent_ddl_race(&err) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        conn.ensure_migrations_table(&MIGRATOR.table_name).await?;
-        let applied = validate_sqlx(&mut conn).await?;
-        ensure!(
-            !drizzle_exists(&mut conn).await? || applied > 0,
-            "Drizzle ledger found without a SQLx baseline; upgrade with the pre-baseline release first"
-        );
-        for migration in MIGRATOR.iter().skip(applied) {
-            conn.apply(&MIGRATOR.table_name, migration).await?;
-        }
-        Ok(())
+        unreachable!()
     }
     .await;
-    let unlock = conn.unlock().await;
     let close = conn.close().await;
     result?;
-    unlock?;
     close?;
     Ok(())
 }
@@ -149,8 +174,6 @@ async fn baseline(conn: &mut PgConnection) -> Result<()> {
     let history: Vec<LegacyMigration> =
         serde_json::from_str(include_str!("../migration-history.json"))?;
     let mut tx = conn.begin().await?;
-    tx.execute("LOCK TABLE _sqlx_migrations IN ACCESS EXCLUSIVE MODE")
-        .await?;
     let rows = applied(&mut tx).await?;
     // A repeated operator command is safe, including after later migrations.
     if validate_sqlx(&mut tx).await.is_ok() && !rows.is_empty() {

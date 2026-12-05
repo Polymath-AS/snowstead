@@ -209,15 +209,6 @@ async fn revoke_token(
         "reason exceeds maximum length",
     )?;
     let mut tx = crate::db::begin(&state).await?;
-    // The jobs this token authorizes come first, in ID order, as every job
-    // writer and publisher locks a job before its token. Whoever acts on the
-    // token's authority shares its row until they commit: the update below
-    // waits for them, and anything that starts later reads it revoked. So
-    // once this returns, nothing more commits on this token's authority.
-    sqlx::query("SELECT FROM push_jobs WHERE authorization_jti=$1 ORDER BY id FOR NO KEY UPDATE")
-        .bind(&jti)
-        .execute(&mut *tx)
-        .await?;
     let changed = sqlx::query!(
         r#"
                 UPDATE api_tokens
@@ -477,34 +468,22 @@ async fn create_token(
         ),
     };
     let org = scope.or(requested_org).unwrap_or("default");
-    // The key share locks below wait for a cache deletion; bound that wait.
     let mut tx = crate::db::begin(&state).await?;
     let literals: Vec<_> = caches
         .iter()
         .filter(|entry| !entry.contains('*'))
         .cloned()
         .collect();
-    let resolved = if literals.is_empty() {
+    let resolved: Vec<(String, i32)> = if literals.is_empty() {
         Vec::new()
     } else {
-        sqlx::query!(
-            r#"
-            SELECT
-                name,
-                id
-            FROM caches
-            WHERE org_id = $1
-                AND name = ANY($2::text[])
-            FOR KEY SHARE
-            "#,
-            org,
-            &literals
-        )
-        .fetch_all(&mut *tx)
-        .await?
+        sqlx::query_as("SELECT name, id FROM caches WHERE org_id = $1 AND name = ANY($2::text[])")
+            .bind(org)
+            .bind(&literals)
+            .fetch_all(&mut *tx)
+            .await?
     };
-    let resolved: std::collections::HashMap<_, _> =
-        resolved.into_iter().map(|r| (r.name, r.id)).collect();
+    let resolved: std::collections::HashMap<_, _> = resolved.into_iter().collect();
     let mut entries = Vec::new();
     for entry in &caches {
         if entry.contains('*') {

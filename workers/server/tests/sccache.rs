@@ -383,12 +383,22 @@ async fn archives_are_immutable_and_reset_expiry_and_slug_changes_hide_them(pool
         .0,
         StatusCode::NOT_FOUND
     );
-    let metered: i64 = sqlx::query_scalar(
-        "SELECT sum(bytes)::bigint FROM bandwidth_daily WHERE org_id='org_a' AND product='sccache'",
-    )
-    .fetch_one(&pool)
+    let metered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let metered: Option<i64> = sqlx::query_scalar(
+                "SELECT sum(bytes)::bigint FROM bandwidth_daily WHERE org_id='org_a' AND product='sccache'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if metered == Some(10) {
+                break metered.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("async bandwidth meter must flush sccache download bytes");
     assert_eq!(metered, 10);
     sqlx::raw_sql("UPDATE sccache_entries SET expires_at=now()-interval '1 second' WHERE cache_id IN (SELECT id FROM caches WHERE name='public'); UPDATE caches SET sccache_generation='reset' WHERE org_id='org_a' AND name='vault';").execute(&pool).await.unwrap();
     for cache in ["public", "vault"] {

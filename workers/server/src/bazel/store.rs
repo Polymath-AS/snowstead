@@ -4,7 +4,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -15,16 +15,36 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion, path::Path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::OwnedSemaphorePermit;
 
-use crate::storage::{Storage, StoredObject};
+use crate::storage::{Storage, StoredObject, StoredStream, UploadMemoryGuard};
 
 const SESSION_LIMIT: usize = 1024 * 1024;
 const SESSION_SECONDS: i64 = 3600;
 const CANDIDATES: usize = 32768;
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const MAX_ACCESS_WRITES: usize = 32;
 static READ_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static ACCESS_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+static ACCESS_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free bounded concurrency guard for best-effort access marker writes.
+struct AccessWriteGuard;
+
+impl AccessWriteGuard {
+    fn try_acquire() -> Option<Self> {
+        ACCESS_WRITES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_ACCESS_WRITES).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AccessWriteGuard {
+    fn drop(&mut self) {
+        ACCESS_WRITES.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// The two Bazel remote-cache namespaces: content-addressed blobs and action
 /// results.
@@ -127,6 +147,13 @@ struct Session {
     expires: i64,
     committed: u64,
     stage: SessionStage,
+}
+
+/// Previously loaded resumable upload session passed from `ByteStream::write`
+/// into `write_stream` to avoid re-reading session state from object storage.
+pub(crate) struct LoadedSession {
+    session: Session,
+    version: UpdateVersion,
 }
 
 /// Legacy session JSON layout written before `SessionStage` became explicit.
@@ -367,6 +394,114 @@ impl Store {
         Ok(Some(object))
     }
 
+    pub(crate) async fn read_kind_stream(
+        &self,
+        kind: Kind,
+        digest: &str,
+    ) -> io::Result<Option<StoredStream>> {
+        let key = self.entry_key(kind, digest)?;
+        if kind == Kind::Cas && digest == EMPTY_SHA256 {
+            return Ok(Some(StoredStream {
+                metadata: object_store::ObjectMeta {
+                    location: Path::from("empty"),
+                    last_modified: Utc::now(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+                stream: Box::pin(stream::empty()),
+            }));
+        }
+        let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
+            return Ok(None);
+        };
+        let object = match self.storage.open_stream(true, &entry.key).await {
+            Ok(object) => object,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if object.metadata.size != entry.size {
+            return Err(invalid("Bazel object size mismatch"));
+        }
+        self.touch(&entry);
+        Ok(Some(object))
+    }
+
+    pub(crate) async fn read_kind_stream_range(
+        &self,
+        kind: Kind,
+        digest: &str,
+        expected_size: u64,
+        start: u64,
+        limit: u64,
+    ) -> io::Result<Option<StoredStream>> {
+        let key = self.entry_key(kind, digest)?;
+        if kind == Kind::Cas && digest == EMPTY_SHA256 {
+            if expected_size != 0 {
+                return Ok(None);
+            }
+            return Ok(Some(StoredStream {
+                metadata: object_store::ObjectMeta {
+                    location: Path::from("empty"),
+                    last_modified: Utc::now(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+                stream: Box::pin(stream::empty()),
+            }));
+        }
+        let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
+            return Ok(None);
+        };
+        if entry.size != expected_size {
+            return Ok(None);
+        }
+        let end = if limit == 0 {
+            entry.size
+        } else {
+            start.saturating_add(limit).min(entry.size)
+        };
+        if start == end {
+            self.touch(&entry);
+            return Ok(Some(StoredStream {
+                metadata: object_store::ObjectMeta {
+                    location: Path::from(entry.key.as_str()),
+                    last_modified: chrono::DateTime::from_timestamp_millis(entry.accessed)
+                        .unwrap_or_else(Utc::now),
+                    size: entry.size,
+                    e_tag: None,
+                    version: None,
+                },
+                stream: Box::pin(stream::empty()),
+            }));
+        }
+        let object = if start == 0 && end == entry.size {
+            match self.storage.open_stream(true, &entry.key).await {
+                Ok(object) => {
+                    if object.metadata.size != entry.size {
+                        return Err(invalid("Bazel object size mismatch"));
+                    }
+                    object
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            match self
+                .storage
+                .open_stream_range(true, &entry.key, start..end)
+                .await
+            {
+                Ok(object) => object,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        };
+        self.touch(&entry);
+        Ok(Some(object))
+    }
+
     pub async fn stat(
         &self,
         kind: &str,
@@ -383,24 +518,26 @@ impl Store {
     ) -> io::Result<Option<object_store::ObjectMeta>> {
         let key = self.entry_key(kind, digest)?;
         if kind == Kind::Cas && digest == EMPTY_SHA256 {
-            return Ok(self
-                .read_kind(kind, digest)
-                .await?
-                .map(|object| object.metadata));
+            return Ok(Some(object_store::ObjectMeta {
+                location: Path::from("empty"),
+                last_modified: Utc::now(),
+                size: 0,
+                e_tag: None,
+                version: None,
+            }));
         }
         let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
             return Ok(None);
         };
-        let metadata = match self.storage.head(true, &entry.key).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if metadata.size != entry.size {
-            return Err(invalid("Bazel object size mismatch"));
-        }
         self.touch(&entry);
-        Ok(Some(metadata))
+        Ok(Some(object_store::ObjectMeta {
+            location: Path::from(entry.key.as_str()),
+            last_modified: chrono::DateTime::from_timestamp_millis(entry.accessed)
+                .unwrap_or_else(Utc::now),
+            size: entry.size,
+            e_tag: None,
+            version: None,
+        }))
     }
 
     fn touch(&self, entry: &Entry) {
@@ -408,12 +545,12 @@ impl Store {
         if READ_SAMPLE
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(64)
-            && let Ok(permit) = ACCESS_WRITES.try_acquire()
+            && let Some(guard) = AccessWriteGuard::try_acquire()
         {
             let marker = self.marker(&entry.key);
             let storage = self.storage.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let _guard = guard;
                 let _ = storage.put(true, &marker, &[]).await;
             });
         }
@@ -477,7 +614,7 @@ impl Store {
         &self,
         digest: &str,
         bytes: Vec<u8>,
-        memory: OwnedSemaphorePermit,
+        memory: UploadMemoryGuard,
     ) -> io::Result<()> {
         let _changed = Changed(self);
         let index = self.entry_key(Kind::Cas, digest)?;
@@ -509,24 +646,23 @@ impl Store {
     }
 
     async fn publish(&self, index: Path, key: String, size: u64) -> io::Result<()> {
+        let receipt = key.replace("/objects/", "/published/");
         let entry = Entry {
             key,
             size,
             accessed: Utc::now().timestamp_millis(),
         };
-        self.metadata
-            .put(
-                &index,
-                serde_json::to_vec(&entry).map_err(io::Error::other)?.into(),
-            )
-            .await
-            .map_err(storage_error)?;
-        // Receipt follows publication. A collector can reclaim this object's
-        // bytes immediately once another pointer replaces it, without guessing
-        // whether an upload still intends to publish. No conditional write/lock.
-        self.storage
-            .put(true, &entry.key.replace("/objects/", "/published/"), &[])
-            .await?;
+        let payload = serde_json::to_vec(&entry).map_err(io::Error::other)?;
+        // Issue the index pointer and publication receipt concurrently to save
+        // a full S3 round-trip on every write.
+        let put_index = async {
+            self.metadata
+                .put(&index, payload.into())
+                .await
+                .map_err(storage_error)
+        };
+        let put_receipt = self.storage.put(true, &receipt, &[]);
+        tokio::try_join!(put_index, put_receipt)?;
         Ok(())
     }
 
@@ -782,14 +918,26 @@ impl Store {
         digest: &str,
         size: u64,
     ) -> io::Result<(u64, bool)> {
+        let (committed, complete, _) = self
+            .upload_status_with_session(resource, digest, size)
+            .await?;
+        Ok((committed, complete))
+    }
+
+    pub(crate) async fn upload_status_with_session(
+        &self,
+        resource: &str,
+        digest: &str,
+        size: u64,
+    ) -> io::Result<(u64, bool, Option<LoadedSession>)> {
         if self
             .stat_kind(Kind::Cas, digest)
             .await?
             .is_some_and(|object| object.size == size)
         {
-            return Ok((size, true));
+            return Ok((size, true, None));
         }
-        let Some((session, _)) = self.load_session(&self.session_key(resource)).await? else {
+        let Some((session, version)) = self.load_session(&self.session_key(resource)).await? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Upload session not found",
@@ -801,7 +949,13 @@ impl Store {
                 "Upload session not found",
             ));
         }
-        Ok((session.committed, session.is_complete()))
+        let committed = session.committed;
+        let complete = session.is_complete();
+        Ok((
+            committed,
+            complete,
+            Some(LoadedSession { session, version }),
+        ))
     }
 
     pub(crate) async fn append(
@@ -846,12 +1000,14 @@ impl Store {
 
     /// Continuous uploads write each byte once. Closing the request stream
     /// checkpoints an immutable prefix; only a resumed RPC reads it back.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_stream(
         &self,
         resource: &str,
         digest: &str,
         size: u64,
         offset: u64,
+        loaded: Option<LoadedSession>,
         body: Body,
         finished: Arc<AtomicBool>,
     ) -> io::Result<u64> {
@@ -862,7 +1018,11 @@ impl Store {
         }
         let now = Utc::now().timestamp();
         let session_key = self.session_key(resource);
-        let (mut session, mode) = self.load_or_create_session(&session_key, now).await?;
+        let (mut session, mode) = match loaded {
+            Some(loaded) => (loaded.session, PutMode::Update(loaded.version)),
+            None if offset == 0 => (Session::new(now), PutMode::Create),
+            None => self.load_or_create_session(&session_key, now).await?,
+        };
         let prior_keys: Vec<String> = session
             .open_chunks(offset, now)?
             .iter()
@@ -873,18 +1033,21 @@ impl Store {
             self.prefix,
             uuid::Uuid::now_v7()
         );
-        let storage = self.storage.clone();
-        let prefixes = stream::iter(prior_keys.into_iter().map(move |key| {
-            let storage = storage.clone();
-            async move {
-                let object = storage.open(true, &key).await?;
-                Ok::<_, io::Error>(tokio_util::io::ReaderStream::new(object.reader))
-            }
-        }))
-        .buffered(1)
-        .try_flatten();
-        let body =
-            Body::from_stream(prefixes.chain(body.into_data_stream().map_err(io::Error::other)));
+        let body = if prior_keys.is_empty() {
+            body
+        } else {
+            let storage = self.storage.clone();
+            let prefixes = stream::iter(prior_keys.into_iter().map(move |key| {
+                let storage = storage.clone();
+                async move {
+                    let object = storage.open_stream(true, &key).await?;
+                    Ok::<_, io::Error>(object.stream)
+                }
+            }))
+            .buffered(1)
+            .try_flatten();
+            Body::from_stream(prefixes.chain(body.into_data_stream().map_err(io::Error::other)))
+        };
         let (hash, received) = self.storage.write_prefix(&key, body, size).await?;
         if received == size && hash != digest {
             self.storage.delete(true, &key).await?;
@@ -939,8 +1102,8 @@ impl Store {
         let bodies = stream::iter(chunks.into_iter().map(move |key| {
             let storage = storage.clone();
             async move {
-                let object = storage.open(true, &key).await?;
-                Ok::<_, io::Error>(tokio_util::io::ReaderStream::new(object.reader))
+                let object = storage.open_stream(true, &key).await?;
+                Ok::<_, io::Error>(object.stream)
             }
         }))
         .buffered(1);

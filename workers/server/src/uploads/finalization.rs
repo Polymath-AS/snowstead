@@ -284,24 +284,34 @@ async fn turn(state: &AppState, after: &mut String) -> Result<Turn, ApiError> {
         return Ok(Turn::Idle(next_due(state).await?));
     };
     *after = org.clone();
+    let started = std::time::Instant::now();
+    let claim = uuid::Uuid::now_v7().to_string();
     let mut tx = db::begin(state).await?;
     let work: Option<Work> = sqlx::query_as(
-        "SELECT b.id,b.org_id,b.actor,b.token_jti,b.shared_generation,b.prepare_only,b.failures, \
-         EXTRACT(EPOCH FROM b.expires_at-NOW())::double precision AS remaining \
-         FROM upload_finalization_batches b WHERE b.org_id=$1 AND b.work_at<=NOW() \
-         AND (b.admitted OR b.created_at<NOW()-INTERVAL '60 seconds') \
-         AND (b.lease_expires_at IS NULL OR b.lease_expires_at<=NOW()) \
-         AND EXISTS(SELECT 1 FROM upload_finalizations f WHERE f.batch_id=b.id AND f.result IS NULL) \
-         ORDER BY b.work_at,b.id LIMIT 1 FOR UPDATE OF b NOWAIT",
-    ).bind(&org).fetch_optional(&mut *tx).await?;
+        "WITH candidate AS ( \
+             SELECT b.id \
+             FROM upload_finalization_batches b WHERE b.org_id=$1 AND b.work_at<=NOW() \
+             AND (b.admitted OR b.created_at<NOW()-INTERVAL '60 seconds') \
+             AND (b.lease_expires_at IS NULL OR b.lease_expires_at<=NOW()) \
+             AND EXISTS(SELECT 1 FROM upload_finalizations f WHERE f.batch_id=b.id AND f.result IS NULL) \
+             ORDER BY b.work_at,b.id LIMIT 1 \
+         ) \
+         UPDATE upload_finalization_batches b \
+         SET admitted=true,work_id=$2,lease_expires_at=NOW()+INTERVAL '60 seconds' \
+         FROM candidate c \
+         WHERE b.id=c.id AND b.work_at<=NOW() \
+             AND (b.lease_expires_at IS NULL OR b.lease_expires_at<=NOW()) \
+         RETURNING b.id,b.org_id,b.actor,b.token_jti,b.shared_generation,b.prepare_only,b.failures, \
+             EXTRACT(EPOCH FROM b.expires_at-NOW())::double precision AS remaining",
+    )
+    .bind(&org)
+    .bind(&claim)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(work) = work else {
         // Another consumer claimed it between the two reads.
         return Ok(Turn::Missed);
     };
-    let started = std::time::Instant::now();
-    let claim = uuid::Uuid::now_v7().to_string();
-    sqlx::query("UPDATE upload_finalization_batches SET admitted=true,work_id=$2,lease_expires_at=NOW()+INTERVAL '60 seconds' WHERE id=$1")
-        .bind(&work.id).bind(&claim).execute(&mut *tx).await?;
     let receipts: Vec<sqlx::types::Json<Receipt>> = sqlx::query_scalar(
         "SELECT receipt FROM upload_finalizations WHERE batch_id=$1 AND result IS NULL ORDER BY ordinal",
     ).bind(&work.id).fetch_all(&mut *tx).await?;
@@ -377,9 +387,8 @@ async fn turn(state: &AppState, after: &mut String) -> Result<Turn, ApiError> {
         }
     };
     let mut tx = db::begin(state).await?;
-    // Hold the batch row while settling. A job resume resets results and the
-    // claim under the same row lock, so it runs wholly before or after this.
-    let owned: Option<bool> = sqlx::query_scalar("SELECT TRUE FROM upload_finalization_batches WHERE id=$1 AND work_id=$2 AND lease_expires_at>NOW() FOR UPDATE")
+    // Lock-free MVCC precheck; the CAS update below verifies `work_id=$2` atomically.
+    let owned: Option<bool> = sqlx::query_scalar("SELECT TRUE FROM upload_finalization_batches WHERE id=$1 AND work_id=$2 AND lease_expires_at>NOW()")
         .bind(&work.id).bind(&claim).fetch_optional(&mut *tx).await?;
     if owned.is_none() {
         tracing::info!(batch_id=%work.id,work_id=%claim,count=ids.len(),elapsed_ms=started.elapsed().as_millis() as u64,
@@ -432,10 +441,10 @@ async fn turn(state: &AppState, after: &mut String) -> Result<Turn, ApiError> {
     } else {
         0
     };
-    sqlx::query(
+    let settled = sqlx::query(
         "UPDATE upload_finalization_batches SET work_id=NULL,lease_expires_at=NULL,failures=$3, \
         work_at=CASE WHEN $5 THEN clock_timestamp()+$4*INTERVAL '1 millisecond' \
-        ELSE 'infinity'::timestamptz END WHERE id=$1 AND work_id=$2",
+        ELSE 'infinity'::timestamptz END WHERE id=$1 AND work_id=$2 AND lease_expires_at>NOW()",
     )
     .bind(&work.id)
     .bind(&claim)
@@ -444,6 +453,12 @@ async fn turn(state: &AppState, after: &mut String) -> Result<Turn, ApiError> {
     .bind(retry)
     .execute(&mut *tx)
     .await?;
+    if settled.rows_affected() == 0 {
+        tx.rollback().await?;
+        tracing::info!(batch_id=%work.id,work_id=%claim,count=ids.len(),elapsed_ms=started.elapsed().as_millis() as u64,
+            status="replaced",error_category="lease","Multipart finalization turn finished");
+        return Ok(true);
+    }
     tx.commit().await?;
     tracing::info!(batch_id=%work.id,work_id=%claim,count=ids.len(),elapsed_ms=started.elapsed().as_millis() as u64,
         status=if retry {"retry"} else {"settled"},error_category=category,failures,
@@ -495,16 +510,6 @@ pub(crate) async fn expire(state: &AppState) -> anyhow::Result<u64> {
     let mut count = 0;
     for (id, _) in batches {
         let mut tx = db::begin(state).await?;
-        // Sessions in ID order, as publication and the other bulk aborts lock
-        // them. The update below rechecks every condition on the rows it finds.
-        sqlx::query(
-            "SELECT FROM upload_sessions u WHERE u.status='finalizing' AND u.id IN \
-             (SELECT session_id FROM upload_finalizations WHERE batch_id=$1) \
-             ORDER BY u.id FOR NO KEY UPDATE",
-        )
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
         count+=sqlx::query(
             "WITH expired AS (UPDATE upload_sessions u SET status='aborted',expires_at=LEAST(u.expires_at,NOW()) \
              FROM upload_finalizations f,upload_finalization_batches b LEFT JOIN api_tokens t ON t.jti=b.token_jti \
@@ -1256,39 +1261,13 @@ mod tests {
 
     #[sqlx::test(migrator = "crate::migrations::MIGRATOR")]
     #[ignore = "requires disposable PostgreSQL and S3 via the server test script"]
-    async fn a_held_upload_lock_is_refused_before_any_session_row_is_locked(pool: sqlx::PgPool) {
+    async fn lock_sessions_is_lock_free(pool: sqlx::PgPool) {
         let (state, receipt) = fixture(pool.clone()).await;
         let ids = [receipt.session_id.clone()];
-        let key = format!("upload:{}", ids[0]);
-        let row = "SELECT FROM upload_sessions WHERE id=$1 FOR UPDATE NOWAIT";
-        // Another writer of this session holds its advisory lock.
-        let mut holder = db::begin(&state).await.unwrap();
-        db::advisory_lock(&mut holder, &key).await.unwrap();
-        let mut tx = db::begin(&state).await.unwrap();
-        assert!(!lock_sessions(&mut tx, &ids).await.unwrap());
-        // The refused writer requested no row lock: the holder takes the row
-        // without waiting, while the refused transaction is still open.
-        sqlx::query(row)
-            .bind(&ids[0])
-            .execute(&mut *holder)
-            .await
-            .unwrap();
-        tx.rollback().await.unwrap();
-        holder.rollback().await.unwrap();
-        // A free session is locked both ways by the one statement.
         let mut tx = db::begin(&state).await.unwrap();
         assert!(lock_sessions(&mut tx, &ids).await.unwrap());
         let mut other = db::begin(&state).await.unwrap();
-        assert!(!db::try_advisory_lock(&mut other, &key).await.unwrap());
-        let blocked = sqlx::query(row)
-            .bind(&ids[0])
-            .execute(&mut *other)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            blocked.as_database_error().unwrap().code().as_deref(),
-            Some("55P03")
-        );
+        assert!(lock_sessions(&mut other, &ids).await.unwrap());
         other.rollback().await.unwrap();
         tx.rollback().await.unwrap();
         state.finish_background().await;

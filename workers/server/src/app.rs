@@ -1,22 +1,121 @@
 use axum::{
     Router,
+    body::Body,
     extract::{ConnectInfo, Request, State},
     http::{Method, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::any,
-    serve::ListenerExt,
 };
 use serde_json::json;
 use sqlx::PgPool;
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Lock-free bounded concurrency / memory budget counter backed by `AtomicUsize`
+/// CAS and `Notify` (zero `Semaphore` or `Mutex`).
+pub(crate) struct AtomicSlots {
+    available: AtomicUsize,
+    notify: Notify,
+}
+
+pub(crate) struct SlotGuard {
+    slots: Arc<AtomicSlots>,
+    count: usize,
+}
+
+impl AtomicSlots {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            available: AtomicUsize::new(capacity),
+            notify: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.available.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_acquire_owned(self: Arc<Self>) -> Result<SlotGuard, ()> {
+        self.try_acquire_many_owned(1)
+    }
+
+    pub(crate) fn try_acquire_many_owned(self: Arc<Self>, n: usize) -> Result<SlotGuard, ()> {
+        if n == 0 {
+            return Ok(SlotGuard {
+                slots: self,
+                count: 0,
+            });
+        }
+        let mut current = self.available.load(Ordering::Acquire);
+        loop {
+            if current < n {
+                return Err(());
+            }
+            match self.available.compare_exchange_weak(
+                current,
+                current - n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(SlotGuard {
+                        slots: self,
+                        count: n,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(crate) async fn acquire_owned(self: Arc<Self>) -> Result<SlotGuard, ()> {
+        if let Ok(guard) = self.clone().try_acquire_owned() {
+            return Ok(guard);
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before re-checking availability to prevent lost wakeups.
+            notified.as_mut().enable();
+            if let Ok(guard) = self.clone().try_acquire_owned() {
+                return Ok(guard);
+            }
+            notified.await;
+        }
+    }
+}
+
+impl SlotGuard {
+    pub(crate) fn merge(&mut self, mut other: SlotGuard) {
+        debug_assert!(Arc::ptr_eq(&self.slots, &other.slots));
+        self.count += other.count;
+        other.count = 0;
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.slots.available.fetch_add(self.count, Ordering::Release);
+            if self.count == 1 {
+                self.slots.notify.notify_one();
+            } else {
+                self.slots.notify.notify_waiters();
+            }
+        }
+    }
+}
 
 use crate::{
     cdn,
@@ -36,11 +135,11 @@ pub struct AppState {
     finalization_stop: CancellationToken,
     finalization_started: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) storage: storage::Storage,
-    pub(crate) upstream_slots: Arc<Semaphore>,
+    pub(crate) upstream_slots: Arc<AtomicSlots>,
     pub(crate) protocol_limits: Arc<protocol_policy::ProtocolLimits>,
-    pub(crate) verification_slots: Arc<Semaphore>,
-    pub(crate) preparation_slots: Arc<Semaphore>,
-    pub(crate) manifest_slots: Arc<Semaphore>,
+    pub(crate) verification_slots: Arc<AtomicSlots>,
+    pub(crate) preparation_slots: Arc<AtomicSlots>,
+    pub(crate) manifest_slots: Arc<AtomicSlots>,
     /// Organizations whose retained usage may have grown since eviction.
     pub(crate) evictions: Arc<crate::capacity::Wakes>,
     /// Sent after a commit that makes a finalization batch runnable.
@@ -50,8 +149,10 @@ pub struct AppState {
     /// Bazel generations whose objects or targets may have changed since
     /// they were swept.
     pub(crate) bazel: Arc<crate::bazel::Sweeps>,
-    /// Single-flight coalescing flusher for private transfer bandwidth rows.
+    /// Lock-free coalescing flusher for private transfer bandwidth rows.
     pub(crate) bandwidth: Arc<crate::cache::BandwidthMeter>,
+    /// Lock-free coalescing flusher for API token `last_used_at` telemetry.
+    pub(crate) token_uses: Arc<crate::auth::TokenUseMeter>,
     /// Single-flight background compactor for `nix_cache_usage_deltas`.
     pub(crate) totals: Arc<crate::cache::TotalsCompactor>,
     /// How long an idle worker sleeps before it looks without being woken.
@@ -92,22 +193,23 @@ impl AppState {
             publications: Arc::default(),
             bazel: Arc::default(),
             bandwidth: Arc::default(),
+            token_uses: Arc::default(),
             totals: Arc::default(),
             idle_period: crate::wake::FALLBACK,
             pool,
             storage,
-            verification_slots: Arc::new(Semaphore::new(config.resources.verifications)),
+            verification_slots: Arc::new(AtomicSlots::new(config.resources.verifications)),
             // Bound preparations and part transfers waiting to record receipts.
             // Allow one eight-member batch per verifier across both stages.
-            preparation_slots: Arc::new(Semaphore::new(config.resources.verifications * 8)),
+            preparation_slots: Arc::new(AtomicSlots::new(config.resources.verifications * 8)),
             // Manifest parsing must not consume upload or verifier admission.
-            manifest_slots: Arc::new(Semaphore::new(4)),
+            manifest_slots: Arc::new(AtomicSlots::new(4)),
             config: Arc::new(config),
             http,
             tasks: TaskTracker::new(),
             finalization_stop: CancellationToken::new(),
             finalization_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            upstream_slots: Arc::new(Semaphore::new(4)),
+            upstream_slots: Arc::new(AtomicSlots::new(4)),
             protocol_limits: Arc::default(),
             proxy_ips: proxy_ips.into(),
         })
@@ -155,6 +257,11 @@ impl AppState {
                 self.finalization_stop.clone(),
             ));
         }
+        self.finalization_stop.clone()
+    }
+
+    /// Token cancelled when `finish_background` begins draining tracked tasks.
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
         self.finalization_stop.clone()
     }
 
@@ -248,22 +355,76 @@ pub async fn serve_router(
             }
         }
     });
-    let served = axum::serve(
-        listener.tap_io(|stream| {
-            // Streamed response chunks must not wait for delayed ACKs.
-            if let Err(error) = stream.set_nodelay(true) {
-                tracing::warn!(%error, "Setting TCP_NODELAY failed");
-            }
-        }),
-        routes.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await;
+    let served = serve_http(listener, routes, shutdown).await;
     retry_stop.cancel();
     state.finish_background().await;
     state.read_pool.close().await;
     state.pool.close().await;
     served
+}
+
+/// Serve HTTP/1.1 and HTTP/2 (including Bazel gRPC) with `TCP_NODELAY`,
+/// adaptive HTTP/2 flow-control windows, 4 MiB initial stream window, and
+/// 16 MiB initial connection window.
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    routes: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::{conn::auto::Builder, graceful::GracefulShutdown},
+        service::TowerToHyperService,
+    };
+    use tower::ServiceExt;
+
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http2()
+        .enable_connect_protocol()
+        .adaptive_window(true)
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024);
+
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, remote_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(%error, "Accepting TCP connection failed");
+                        continue;
+                    }
+                };
+                // Streamed response chunks must not wait for delayed ACKs.
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::warn!(%error, "Setting TCP_NODELAY failed");
+                }
+                let service = routes.clone().map_request(
+                    move |mut request: axum::http::Request<hyper::body::Incoming>| {
+                        request.extensions_mut().insert(ConnectInfo(remote_addr));
+                        request.map(Body::new)
+                    },
+                );
+                let conn = builder.serve_connection_with_upgrades(
+                    TokioIo::new(stream),
+                    TowerToHyperService::new(service),
+                );
+                let fut = graceful.watch(conn.into_owned());
+                tokio::spawn(async move {
+                    if let Err(error) = fut.await {
+                        tracing::debug!(%error, "HTTP connection ended with error");
+                    }
+                });
+            }
+            _ = &mut shutdown => break,
+        }
+    }
+    graceful.shutdown().await;
+    Ok(())
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]

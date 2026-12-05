@@ -1,6 +1,8 @@
-//! Generation-scoped compiler artifacts. SQL reserves/adopts/publishes; HTTP
-//! bodies stream to attempt-owned files without borrowing a pool connection.
-use crate::db::Transaction;
+//! Generation-scoped compiler artifacts. Plain MVCC reads and single-statement
+//! lock-free upserts; HTTP bodies stream directly to immutable object keys
+//! without holding database connections or row locks.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -10,11 +12,41 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use snowstead_cache_types::Compiler;
-use tokio_util::io::ReaderStream;
 
 use crate::{AppState, authz::Resource, cache, error::ApiError, protocol_policy::Admission};
 
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ACCESS_WRITES: usize = 32;
+
+static ACCESS_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+struct AccessGuard;
+
+impl AccessGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACCESS_WRITES.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_ACCESS_WRITES {
+                return None;
+            }
+            match ACCESS_WRITES.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for AccessGuard {
+    fn drop(&mut self) {
+        ACCESS_WRITES.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[derive(Clone)]
 pub struct Target {
@@ -24,12 +56,13 @@ pub struct Target {
     pub generation: String,
     pub created_at: DateTime<Utc>,
     action: String,
+    private_caches: bool,
+    storage_limit: Option<i64>,
 }
 
+#[derive(Clone, sqlx::FromRow)]
 struct Entry {
     id: String,
-    cache_id: Option<i32>,
-    generation: String,
     r2_key: String,
     size: i64,
     output: Option<String>,
@@ -57,23 +90,73 @@ impl Entry {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct LookupRow {
+    cache_id: i32,
+    org: String,
+    public: bool,
+    generation: String,
+    created_at: DateTime<Utc>,
+    private_caches: bool,
+    storage_limit: Option<i64>,
+    entry_id: Option<String>,
+    entry_r2_key: Option<String>,
+    entry_size: Option<i64>,
+    entry_output: Option<String>,
+    entry_stored_at: Option<DateTime<Utc>>,
+    entry_uploaded_at: Option<DateTime<Utc>>,
+    entry_expires_at: Option<DateTime<Utc>>,
+    entry_access_due: Option<bool>,
+}
+
+impl LookupRow {
+    fn into_parts(self, action: String) -> (Target, Option<Entry>) {
+        let target = Target {
+            cache_id: self.cache_id,
+            org: self.org,
+            public: self.public,
+            generation: self.generation,
+            created_at: self.created_at,
+            action,
+            private_caches: self.private_caches,
+            storage_limit: self.storage_limit,
+        };
+        let entry = match (
+            self.entry_id,
+            self.entry_r2_key,
+            self.entry_size,
+            self.entry_expires_at,
+        ) {
+            (Some(id), Some(r2_key), Some(size), Some(expires_at)) => Some(Entry {
+                id,
+                r2_key,
+                size,
+                output: self.entry_output,
+                stored_at: self.entry_stored_at,
+                uploaded_at: self.entry_uploaded_at,
+                expires_at,
+                access_due: self.entry_access_due.unwrap_or(false),
+            }),
+            _ => None,
+        };
+        (target, entry)
+    }
+}
+
+fn is_fk_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(|db| db.code().as_deref() == Some("23503"))
+}
+
 fn error(status: StatusCode, message: &str) -> ApiError {
     ApiError::new(status, message)
 }
+
 fn busy(message: &str) -> ApiError {
     error(StatusCode::SERVICE_UNAVAILABLE, message)
         .header(header::RETRY_AFTER, HeaderValue::from_static("1"))
 }
-fn lock_error(error: sqlx::Error) -> ApiError {
-    if error
-        .as_database_error()
-        .is_some_and(|error| error.code().as_deref() == Some("55P03"))
-    {
-        busy("Upload is busy; retry")
-    } else {
-        error.into()
-    }
-}
+
 const PRIVATE_REFUSED: &str = "this org does not allow private caches: its private caches keep serving their paths, but take no pushes, and no new ones can be made";
 
 /// One authorized request against a compiler cache. Holding it keeps the
@@ -81,12 +164,13 @@ const PRIVATE_REFUSED: &str = "this org does not allow private caches: its priva
 pub struct Access {
     pub target: Target,
     product: Compiler,
+    entry: Option<Entry>,
     _admission: Option<Admission>,
 }
 
 impl Access {
     pub async fn download(&self, state: &AppState, head: bool) -> Result<Response, ApiError> {
-        download(state, &self.target, head, self.product).await
+        download(state, &self.target, self.entry.as_ref(), head, self.product).await
     }
 
     pub async fn upload(
@@ -100,6 +184,7 @@ impl Access {
         upload(
             state,
             target,
+            self.entry.as_ref(),
             self.product,
             &target.action,
             size,
@@ -111,7 +196,7 @@ impl Access {
 }
 
 /// The shared entry to a compiler cache, after the protocol has parsed its
-/// own grammar: admission, lookup, then authorization.
+/// own grammar: admission, combined cache+entry lookup, then authorization.
 pub async fn open(
     state: &AppState,
     product: Compiler,
@@ -128,7 +213,7 @@ pub async fn open(
         Compiler::Sccache => Some(state.protocol_limits.admit_sccache(slug, write).await?),
         Compiler::Go => None,
     };
-    let target = target(state, slug, name, product, action)
+    let (target, entry) = lookup(state, slug, name, product, action, write)
         .await?
         .ok_or_else(cache::not_found)?;
     cache::authorize_protocol(
@@ -143,168 +228,148 @@ pub async fn open(
     Ok(Access {
         target,
         product,
+        entry,
         _admission: admission,
     })
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn target(
+async fn lookup(
     state: &AppState,
     slug: &str,
     name: &str,
     product: Compiler,
     action: &str,
-) -> Result<Option<Target>, ApiError> {
-    Ok(match product {
+    write: bool,
+) -> Result<Option<(Target, Option<Entry>)>, ApiError> {
+    let sql = match product {
         Compiler::Go => {
-            sqlx::query_as!(
-                Target,
-                r#"
-                SELECT
-                    c.id AS cache_id,
-                    c.org_id AS org,
-                    c.is_public AS public,
-                    c.go_generation AS generation,
-                    c.created_at,
-                    $3::text AS "action!"
-                FROM caches c
-                JOIN orgs o ON o.id = c.org_id
-                WHERE o.slug = $1
-                    AND c.name = $2
-                    AND EXISTS (
-                        SELECT 1
-                        FROM cache_protocols p
-                        WHERE p.cache_id = c.id
-                            AND p.protocol = 'go'
-                    )
-                "#,
-                slug,
-                name,
-                action,
-            )
-            .fetch_optional(&state.pool)
-            .await?
-        }
-        Compiler::Sccache => {
-            sqlx::query_as!(
-                Target,
-                r#"
-                SELECT
-                    c.id AS cache_id,
-                    c.org_id AS org,
-                    c.is_public AS public,
-                    c.sccache_generation AS generation,
-                    c.created_at,
-                    $3::text AS "action!"
-                FROM caches c
-                JOIN orgs o ON o.id = c.org_id
-                WHERE o.slug = $1
-                    AND c.name = $2
-                    AND EXISTS (
-                        SELECT 1
-                        FROM cache_protocols p
-                        WHERE p.cache_id = c.id
-                            AND p.protocol = 'sccache'
-                    )
-                "#,
-                slug,
-                name,
-                action,
-            )
-            .fetch_optional(&state.pool)
-            .await?
-        }
-    })
-}
-
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn download(
-    state: &AppState,
-    target: &Target,
-    head: bool,
-    product: Compiler,
-) -> Result<Response, ApiError> {
-    let kind = product.as_str();
-    let entry = match product {
-        Compiler::Go => sqlx::query_as!(
-            Entry,
             r#"
             SELECT
-                e.id,
-                e.cache_id,
-                e.generation,
-                e.r2_key,
-                e.size,
-                e.output,
-                e.stored_at,
-                e.uploaded_at,
-                e.expires_at,
-                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-            FROM go_entries e
-            JOIN caches c ON c.id = e.cache_id
-            WHERE c.id = $1
-                AND c.go_generation = $2
-                AND c.is_public = $3
-                AND e.generation = $2
-                AND e.action = $4
+                c.id AS cache_id,
+                c.org_id AS org,
+                c.is_public AS public,
+                c.go_generation AS generation,
+                c.created_at,
+                o.private_caches,
+                o.storage_limit,
+                e.id AS entry_id,
+                e.r2_key AS entry_r2_key,
+                e.size AS entry_size,
+                e.output AS entry_output,
+                e.stored_at AS entry_stored_at,
+                e.uploaded_at AS entry_uploaded_at,
+                e.expires_at AS entry_expires_at,
+                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS entry_access_due
+            FROM caches c
+            JOIN orgs o ON o.id = c.org_id
+            LEFT JOIN go_entries e ON $3 <> ''
+                AND e.cache_id = c.id
+                AND e.generation = c.go_generation
+                AND e.action = $3
                 AND e.expires_at > NOW()
-                AND e.uploaded_at IS NOT NULL
+                AND ($4 OR e.uploaded_at IS NOT NULL)
+            WHERE o.slug = $1
+                AND c.name = $2
                 AND EXISTS (
                     SELECT 1
                     FROM cache_protocols p
                     WHERE p.cache_id = c.id
                         AND p.protocol = 'go'
                 )
-            "#,
-            target.cache_id,
-            &target.generation,
-            target.public,
-            &target.action,
-        )
-        .fetch_optional(&state.pool)
-        .await?,
-        Compiler::Sccache => sqlx::query_as!(
-            Entry,
+            "#
+        }
+        Compiler::Sccache => {
             r#"
             SELECT
-                e.id,
-                e.cache_id,
-                e.generation,
-                e.r2_key,
-                e.size,
-                NULL::text AS output,
-                e.stored_at,
-                e.uploaded_at,
-                e.expires_at,
-                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-            FROM sccache_entries e
-            JOIN caches c ON c.id = e.cache_id
-            WHERE c.id = $1
-                AND c.sccache_generation = $2
-                AND c.is_public = $3
-                AND e.generation = $2
-                AND e.action = $4
+                c.id AS cache_id,
+                c.org_id AS org,
+                c.is_public AS public,
+                c.sccache_generation AS generation,
+                c.created_at,
+                o.private_caches,
+                o.storage_limit,
+                e.id AS entry_id,
+                e.r2_key AS entry_r2_key,
+                e.size AS entry_size,
+                NULL::text AS entry_output,
+                e.stored_at AS entry_stored_at,
+                e.uploaded_at AS entry_uploaded_at,
+                e.expires_at AS entry_expires_at,
+                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS entry_access_due
+            FROM caches c
+            JOIN orgs o ON o.id = c.org_id
+            LEFT JOIN sccache_entries e ON $3 <> ''
+                AND e.cache_id = c.id
+                AND e.generation = c.sccache_generation
+                AND e.action = $3
                 AND e.expires_at > NOW()
-                AND e.uploaded_at IS NOT NULL
+                AND ($4 OR e.uploaded_at IS NOT NULL)
+            WHERE o.slug = $1
+                AND c.name = $2
                 AND EXISTS (
                     SELECT 1
                     FROM cache_protocols p
                     WHERE p.cache_id = c.id
                         AND p.protocol = 'sccache'
                 )
-            "#,
-            target.cache_id,
-            &target.generation,
-            target.public,
-            &target.action,
-        )
+            "#
+        }
+    };
+    let row = sqlx::query_as::<_, LookupRow>(sql)
+        .bind(slug)
+        .bind(name)
+        .bind(action)
+        .bind(write)
         .fetch_optional(&state.pool)
-        .await?,
+        .await?;
+    Ok(row.map(|row| row.into_parts(action.to_owned())))
+}
+
+/// Best-effort asynchronous LRU timestamp update, bounded by an atomic cap
+/// and using a plain lock-free UPDATE (no row locks, never blocks responses).
+fn record_access(state: &AppState, product: Compiler, id: String) {
+    let Some(guard) = AccessGuard::try_acquire() else {
+        return;
+    };
+    let owned = state.clone();
+    state.tasks.spawn(async move {
+        let _guard = guard;
+        let sql = match product {
+            Compiler::Go => {
+                "UPDATE go_entries \
+                 SET last_accessed_at = NOW() \
+                 WHERE id = $1 \
+                     AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')"
+            }
+            Compiler::Sccache => {
+                "UPDATE sccache_entries \
+                 SET last_accessed_at = NOW() \
+                 WHERE id = $1 \
+                     AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')"
+            }
+        };
+        if sqlx::query(sql).bind(&id).execute(&owned.pool).await.is_err() {
+            tracing::warn!("Recording compiler access failed");
+        }
+    });
+}
+
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+async fn download(
+    state: &AppState,
+    target: &Target,
+    entry: Option<&Entry>,
+    head: bool,
+    product: Compiler,
+) -> Result<Response, ApiError> {
+    let entry = entry.ok_or_else(|| error(StatusCode::NOT_FOUND, "Not Found"))?;
+    if entry.expires_at <= Utc::now() {
+        return Err(error(StatusCode::NOT_FOUND, "Not Found"));
     }
-    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Not Found"))?;
     // Compiler artifacts always live in the private bucket, including artifacts
     // belonging to public caches. Only the protocol serves them after its access checks.
-    let object = if head {
+    let (metadata, stream) = if head {
         state
             .storage
             .head(true, &entry.r2_key)
@@ -313,9 +378,9 @@ async fn download(
     } else {
         state
             .storage
-            .open(true, &entry.r2_key)
+            .open_stream(true, &entry.r2_key)
             .await
-            .map(|object| (object.metadata, Some(object.reader)))
+            .map(|object| (object.metadata, Some(object.stream)))
     }
     .map_err(|e| {
         error(
@@ -331,74 +396,23 @@ async fn download(
             },
         )
     })?;
-    let (metadata, reader) = object;
     if metadata.size != entry.size as u64 {
         return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"));
     }
     if entry.expires_at <= Utc::now() {
         return Err(error(StatusCode::NOT_FOUND, "Not Found"));
     }
-    // Neither telemetry write depends on the other. Wait for both, without
-    // borrowing a transaction or making transfer success depend on telemetry.
-    let bandwidth = async {
-        if !head
-            && sqlx::query!(
-                r#"
-                INSERT INTO bandwidth_daily (org_id, cache_id, product, day, bytes)
-                VALUES ($1, $2, $3, (NOW() AT TIME ZONE 'UTC')::date, $4)
-                ON CONFLICT (org_id, cache_id, product, day) DO UPDATE
-                SET bytes = bandwidth_daily.bytes + EXCLUDED.bytes
-                "#,
-                &target.org,
-                target.cache_id,
-                kind,
-                entry.size,
-            )
-            .execute(&state.pool)
-            .await
-            .is_err()
-        {
-            tracing::warn!("Recording compiler bandwidth failed");
-        }
-    };
-    let access = async {
-        if entry.access_due {
-            let result = match product {
-                Compiler::Go => sqlx::query!(
-                    r#"
-                    UPDATE go_entries
-                    SET last_accessed_at = NOW()
-                    WHERE id = $1
-                        AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')
-                    "#,
-                    &entry.id,
-                )
-                .execute(&state.pool)
-                .await,
-                Compiler::Sccache => sqlx::query!(
-                    r#"
-                    UPDATE sccache_entries
-                    SET last_accessed_at = NOW()
-                    WHERE id = $1
-                        AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')
-                    "#,
-                    &entry.id,
-                )
-                .execute(&state.pool)
-                .await,
-            };
-            if result.is_err() {
-                tracing::warn!("Recording compiler access failed");
-            }
-        }
-    };
-    tokio::join!(bandwidth, access);
-    if entry.expires_at <= Utc::now() {
-        return Err(error(StatusCode::NOT_FOUND, "Not Found"));
+    if !head {
+        state
+            .bandwidth
+            .record(state, &target.org, target.cache_id, product.as_str(), entry.size as u64);
     }
-    let body = reader.map_or_else(Body::empty, |reader| {
+    if entry.access_due {
+        record_access(state, product, entry.id.clone());
+    }
+    let body = stream.map_or_else(Body::empty, |stream| {
         Body::from_stream(crate::profile_stream!(
-            ReaderStream::with_capacity(reader, cache::STREAM_CHUNK_BYTES),
+            stream,
             label = "artifacts.download_body"
         ))
     });
@@ -414,10 +428,10 @@ async fn download(
         body,
     )
         .into_response();
-    if let Some(output) = entry.output {
+    if let Some(output) = &entry.output {
         response.headers_mut().insert(
             "x-snowstead-output-id",
-            HeaderValue::from_str(&output)
+            HeaderValue::from_str(output)
                 .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid stored output"))?,
         );
     }
@@ -443,766 +457,676 @@ async fn consume_hash(body: Body, size: u64) -> Result<String, ApiError> {
     }
     Ok(hex::encode(hash.finalize()))
 }
+
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub async fn consume(body: Body, size: u64) -> Result<(), ApiError> {
-    consume_hash(body, size).await.map(|_| ())
+    let stream = crate::profile_stream!(body.into_data_stream(), label = "artifacts.consume_body");
+    futures_util::pin_mut!(stream);
+    let mut count = 0u64;
+    while let Some(bytes) = stream.next().await {
+        let bytes = bytes.map_err(|_| error(StatusCode::BAD_REQUEST, "Content length mismatch"))?;
+        count = count.saturating_add(bytes.len() as u64);
+        if count > size {
+            return Err(error(StatusCode::BAD_REQUEST, "Content length mismatch"));
+        }
+    }
+    if count != size {
+        return Err(error(StatusCode::BAD_REQUEST, "Content length mismatch"));
+    }
+    Ok(())
 }
 
-// Every compiler writer takes cache -> entry. A key share lock on the cache
-// row holds its generation and visibility: a reset, a visibility change, and
-// deletion take the row FOR UPDATE, and cannot be undone by an older
-// in-flight transfer. The org row is shared against a policy change.
-struct Policy {
-    generation: String,
-    public: bool,
-    private_caches: bool,
-    storage_limit: Option<i64>,
+async fn consume_checked(body: Body, size: u64, output: Option<&str>) -> Result<(), ApiError> {
+    match output {
+        Some(expected) => {
+            let digest = consume_hash(body, size).await?;
+            if digest != expected {
+                return Err(error(StatusCode::BAD_REQUEST, "Artifact checksum mismatch"));
+            }
+            Ok(())
+        }
+        None => consume(body, size).await,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct CommitResult {
+    inserted_id: Option<String>,
+    policy_public: Option<bool>,
+    policy_private_caches: Option<bool>,
+}
+
+struct Transfer {
+    id: String,
+    key: String,
+    stored_at: DateTime<Utc>,
+}
+
+fn check_policy_failure(result: &CommitResult) -> Option<ApiError> {
+    match (result.policy_public, result.policy_private_caches) {
+        (None, _) => Some(busy("Cache changed; retry")),
+        (Some(false), Some(false)) => Some(error(StatusCode::FORBIDDEN, PRIVATE_REFUSED)),
+        _ => None,
+    }
+}
+
+async fn fetch_entry_by_action(
+    state: &AppState,
+    target: &Target,
+    product: Compiler,
+) -> Result<Option<Entry>, ApiError> {
+    let sql = match product {
+        Compiler::Go => {
+            r#"
+            SELECT
+                e.id,
+                e.r2_key,
+                e.size,
+                e.output,
+                e.stored_at,
+                e.uploaded_at,
+                e.expires_at,
+                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS access_due
+            FROM go_entries e
+            WHERE e.cache_id = $1
+                AND e.generation = $2
+                AND e.action = $3
+            "#
+        }
+        Compiler::Sccache => {
+            r#"
+            SELECT
+                e.id,
+                e.r2_key,
+                e.size,
+                NULL::text AS output,
+                e.stored_at,
+                e.uploaded_at,
+                e.expires_at,
+                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS access_due
+            FROM sccache_entries e
+            WHERE e.cache_id = $1
+                AND e.generation = $2
+                AND e.action = $3
+            "#
+        }
+    };
+    Ok(sqlx::query_as::<_, Entry>(sql)
+        .bind(target.cache_id)
+        .bind(&target.generation)
+        .bind(&target.action)
+        .fetch_optional(&state.pool)
+        .await?)
+}
+
+async fn publish_existing(
+    state: &AppState,
+    target: &Target,
+    product: Compiler,
+    entry_id: &str,
+    stored_at: DateTime<Utc>,
+) -> Result<Response, ApiError> {
+    let sql = match product {
+        Compiler::Go => {
+            r#"
+            WITH policy AS (
+                SELECT c.id, c.is_public, o.private_caches
+                FROM caches c
+                JOIN orgs o ON o.id = c.org_id
+                WHERE c.id = $2
+                    AND c.org_id = $5
+                    AND c.go_generation = $3
+                    AND EXISTS (
+                        SELECT 1
+                        FROM cache_protocols p
+                        WHERE p.cache_id = c.id
+                            AND p.protocol = 'go'
+                    )
+            ),
+            updated AS (
+                UPDATE go_entries e
+                SET
+                    stored_at = COALESCE(e.stored_at, $4),
+                    uploaded_at = COALESCE(e.uploaded_at, COALESCE(e.stored_at, $4)),
+                    expires_at = CASE
+                        WHEN e.uploaded_at IS NULL THEN COALESCE(e.stored_at, $4) + INTERVAL '7 days'
+                        ELSE e.expires_at
+                    END
+                FROM policy p
+                WHERE e.id = $1
+                    AND e.cache_id = p.id
+                    AND e.generation = $3
+                    AND e.expires_at > NOW()
+                    AND (p.is_public OR p.private_caches)
+                RETURNING e.id
+            )
+            SELECT
+                (SELECT id FROM updated) AS inserted_id,
+                (SELECT is_public FROM policy) AS policy_public,
+                (SELECT private_caches FROM policy) AS policy_private_caches
+            "#
+        }
+        Compiler::Sccache => {
+            r#"
+            WITH policy AS (
+                SELECT c.id, c.is_public, o.private_caches
+                FROM caches c
+                JOIN orgs o ON o.id = c.org_id
+                WHERE c.id = $2
+                    AND c.org_id = $5
+                    AND c.sccache_generation = $3
+                    AND EXISTS (
+                        SELECT 1
+                        FROM cache_protocols p
+                        WHERE p.cache_id = c.id
+                            AND p.protocol = 'sccache'
+                    )
+            ),
+            updated AS (
+                UPDATE sccache_entries e
+                SET
+                    stored_at = COALESCE(e.stored_at, $4),
+                    uploaded_at = COALESCE(e.uploaded_at, COALESCE(e.stored_at, $4)),
+                    expires_at = CASE
+                        WHEN e.uploaded_at IS NULL THEN COALESCE(e.stored_at, $4) + INTERVAL '7 days'
+                        ELSE e.expires_at
+                    END
+                FROM policy p
+                WHERE e.id = $1
+                    AND e.cache_id = p.id
+                    AND e.generation = $3
+                    AND e.expires_at > NOW()
+                    AND (p.is_public OR p.private_caches)
+                RETURNING e.id
+            )
+            SELECT
+                (SELECT id FROM updated) AS inserted_id,
+                (SELECT is_public FROM policy) AS policy_public,
+                (SELECT private_caches FROM policy) AS policy_private_caches
+            "#
+        }
+    };
+    let result = match sqlx::query_as::<_, CommitResult>(sql)
+        .bind(entry_id)
+        .bind(target.cache_id)
+        .bind(&target.generation)
+        .bind(stored_at)
+        .bind(&target.org)
+        .fetch_one(&state.pool)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) if is_fk_violation(&err) => {
+            return Err(error(StatusCode::NOT_FOUND, "Not Found"));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if result.inserted_id.is_some() {
+        state.evictions.request(&target.org);
+        return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
+    }
+    if let Some(err) = check_policy_failure(&result) {
+        return Err(err);
+    }
+    Err(busy("Upload expired; retry"))
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn policy(
-    tx: &mut Transaction,
+async fn commit_upload(
+    state: &AppState,
     target: &Target,
     product: Compiler,
-    changed_status: StatusCode,
-) -> Result<Option<i64>, ApiError> {
-    let row = crate::profile_future!(
-        async {
-            match product {
-                Compiler::Go => {
-                    sqlx::query_as!(
-                        Policy,
-                        r#"
-                        SELECT
-                            c.go_generation AS generation,
-                            c.is_public AS public,
-                            o.private_caches,
-                            o.storage_limit
+    transfer: Transfer,
+    size: i64,
+    output: Option<String>,
+) -> Result<Response, ApiError> {
+    for _ in 0..3 {
+        let query_result = match product {
+            Compiler::Go => {
+                sqlx::query_as::<_, CommitResult>(
+                    r#"
+                    WITH policy AS (
+                        SELECT c.id, c.is_public, o.private_caches
                         FROM caches c
                         JOIN orgs o ON o.id = c.org_id
-                        WHERE c.id = $1
-                            AND c.org_id = $2
+                        WHERE c.id = $2
+                            AND c.org_id = $8
+                            AND c.go_generation = $3
                             AND EXISTS (
                                 SELECT 1
                                 FROM cache_protocols p
                                 WHERE p.cache_id = c.id
                                     AND p.protocol = 'go'
                             )
-                        FOR KEY SHARE OF c NOWAIT
-                        FOR SHARE OF o NOWAIT
-                        "#,
-                        target.cache_id,
-                        &target.org,
-                    )
-                    .fetch_optional(&mut **tx)
-                    .await
-                }
-                Compiler::Sccache => {
-                    sqlx::query_as!(
-                        Policy,
-                        r#"
+                    ),
+                    inserted AS (
+                        INSERT INTO go_entries (
+                            id,
+                            cache_id,
+                            generation,
+                            action,
+                            r2_key,
+                            size,
+                            output,
+                            stored_at,
+                            uploaded_at,
+                            expires_at
+                        )
                         SELECT
-                            c.sccache_generation AS generation,
-                            c.is_public AS public,
-                            o.private_caches,
-                            o.storage_limit
+                            $1,
+                            p.id,
+                            $3,
+                            $4,
+                            $5,
+                            $6,
+                            $7,
+                            $9,
+                            $9,
+                            $9 + INTERVAL '7 days'
+                        FROM policy p
+                        WHERE p.is_public OR p.private_caches
+                        ON CONFLICT (cache_id, generation, action) DO NOTHING
+                        RETURNING id
+                    )
+                    SELECT
+                        (SELECT id FROM inserted) AS inserted_id,
+                        (SELECT is_public FROM policy) AS policy_public,
+                        (SELECT private_caches FROM policy) AS policy_private_caches
+                    "#,
+                )
+                .bind(&transfer.id)
+                .bind(target.cache_id)
+                .bind(&target.generation)
+                .bind(&target.action)
+                .bind(&transfer.key)
+                .bind(size)
+                .bind(output.as_deref().unwrap_or_default())
+                .bind(&target.org)
+                .bind(transfer.stored_at)
+                .fetch_one(&state.pool)
+                .await
+            }
+            Compiler::Sccache => {
+                sqlx::query_as::<_, CommitResult>(
+                    r#"
+                    WITH policy AS (
+                        SELECT c.id, c.is_public, o.private_caches
                         FROM caches c
                         JOIN orgs o ON o.id = c.org_id
-                        WHERE c.id = $1
-                            AND c.org_id = $2
+                        WHERE c.id = $2
+                            AND c.org_id = $7
+                            AND c.sccache_generation = $3
                             AND EXISTS (
                                 SELECT 1
                                 FROM cache_protocols p
                                 WHERE p.cache_id = c.id
                                     AND p.protocol = 'sccache'
                             )
-                        FOR KEY SHARE OF c NOWAIT
-                        FOR SHARE OF o NOWAIT
-                        "#,
-                        target.cache_id,
-                        &target.org,
+                    ),
+                    inserted AS (
+                        INSERT INTO sccache_entries (
+                            id,
+                            cache_id,
+                            generation,
+                            action,
+                            r2_key,
+                            size,
+                            stored_at,
+                            uploaded_at,
+                            expires_at
+                        )
+                        SELECT
+                            $1,
+                            p.id,
+                            $3,
+                            $4,
+                            $5,
+                            $6,
+                            $8,
+                            $8,
+                            $8 + INTERVAL '7 days'
+                        FROM policy p
+                        WHERE p.is_public OR p.private_caches
+                        ON CONFLICT (cache_id, generation, action) DO NOTHING
+                        RETURNING id
                     )
-                    .fetch_optional(&mut **tx)
-                    .await
+                    SELECT
+                        (SELECT id FROM inserted) AS inserted_id,
+                        (SELECT is_public FROM policy) AS policy_public,
+                        (SELECT private_caches FROM policy) AS policy_private_caches
+                    "#,
+                )
+                .bind(&transfer.id)
+                .bind(target.cache_id)
+                .bind(&target.generation)
+                .bind(&target.action)
+                .bind(&transfer.key)
+                .bind(size)
+                .bind(&target.org)
+                .bind(transfer.stored_at)
+                .fetch_one(&state.pool)
+                .await
+            }
+        };
+
+        let result = match query_result {
+            Ok(result) => result,
+            Err(err) if is_fk_violation(&err) => {
+                let _ = state.storage.delete(true, &transfer.key).await;
+                return Err(error(StatusCode::NOT_FOUND, "Not Found"));
+            }
+            Err(err) => {
+                let _ = state.storage.delete(true, &transfer.key).await;
+                return Err(err.into());
+            }
+        };
+
+        if result.inserted_id.is_some() {
+            // Post-commit OCC generation check: if a concurrent cache reset
+            // bumped the generation after our statement snapshot and missed
+            // this row in its eviction trigger, retract the stale row cleanly.
+            let retract_sql = match product {
+                Compiler::Go => {
+                    "DELETE FROM go_entries e \
+                     WHERE e.id = $1 \
+                         AND NOT EXISTS ( \
+                             SELECT 1 FROM caches c \
+                             WHERE c.id = $2 AND c.go_generation = $3 \
+                         ) \
+                         AND NOT EXISTS ( \
+                             SELECT 1 FROM eviction_logs l \
+                             WHERE l.cache_id = $2 AND l.product = 'go' AND l.key = $4 \
+                         )"
                 }
-            }
-        },
-        label = "artifacts.policy_row_lock"
-    )
-    .await
-    .map_err(lock_error)?;
-    let changed = || {
-        if changed_status == StatusCode::SERVICE_UNAVAILABLE {
-            busy("Cache changed; retry")
-        } else {
-            error(changed_status, "Cache changed; retry")
-        }
-    };
-    let Some(row) = row else {
-        return Err(changed());
-    };
-    if row.generation != target.generation {
-        return Err(changed());
-    }
-    if !row.public && !row.private_caches {
-        return Err(error(StatusCode::FORBIDDEN, PRIVATE_REFUSED));
-    }
-    Ok(row.storage_limit)
-}
-
-struct StagingUsage {
-    count: i64,
-    bytes: i64,
-}
-
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn reserve(
-    state: &AppState,
-    target: &Target,
-    product: Compiler,
-    action: &str,
-    size: u64,
-    output: Option<&str>,
-) -> Result<Entry, ApiError> {
-    let kind = product.as_str();
-    let mut tx = crate::profile_future!(
-        crate::db::begin(state),
-        label = "artifacts.reserve_pool_begin"
-    )
-    .await?;
-    let mut limit = policy(&mut tx, target, product, StatusCode::CONFLICT).await?;
-    let too_large = || {
-        error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Artifact exceeds retained capacity",
-        )
-    };
-    match product {
-        Compiler::Go if limit.is_some_and(|n| size > n as u64) => return Err(too_large()),
-        Compiler::Go | Compiler::Sccache => {}
-    }
-    let existing = match product {
-        Compiler::Go => sqlx::query_as!(
-            Entry,
-            r#"
-            WITH expired AS (
-                UPDATE go_entries
-                SET cache_id = NULL
-                WHERE cache_id = $1
-                    AND generation = $2
-                    AND action = $3
-                    AND expires_at <= NOW()
-            )
-            SELECT
-                e.id,
-                e.cache_id,
-                e.generation,
-                e.r2_key,
-                e.size,
-                e.output,
-                e.stored_at,
-                e.uploaded_at,
-                e.expires_at,
-                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-            FROM go_entries e
-            WHERE e.cache_id = $1
-                AND e.generation = $2
-                AND e.action = $3
-                AND e.expires_at > NOW()
-            FOR UPDATE OF e NOWAIT
-            "#,
-            target.cache_id,
-            &target.generation,
-            action,
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(lock_error)?,
-        Compiler::Sccache => sqlx::query_as!(
-            Entry,
-            r#"
-            WITH expired AS (
-                UPDATE sccache_entries
-                SET cache_id = NULL
-                WHERE cache_id = $1
-                    AND generation = $2
-                    AND action = $3
-                    AND expires_at <= NOW()
-            )
-            SELECT
-                e.id,
-                e.cache_id,
-                e.generation,
-                e.r2_key,
-                e.size,
-                NULL::text AS output,
-                e.stored_at,
-                e.uploaded_at,
-                e.expires_at,
-                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-            FROM sccache_entries e
-            WHERE e.cache_id = $1
-                AND e.generation = $2
-                AND e.action = $3
-                AND e.expires_at > NOW()
-            FOR UPDATE OF e NOWAIT
-            "#,
-            target.cache_id,
-            &target.generation,
-            action,
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(lock_error)?,
-    };
-    let existing = match existing {
-        Some(entry) if entry.phase() != ArtifactPhase::Reserved || size <= entry.size as u64 => {
-            tx.commit().await?;
-            return Ok(entry);
-        }
-        Some(entry) => {
-            // A lost pre-migration acknowledgement may leave an immutable
-            // object without stored_at. It needs no reservation growth. Probe
-            // without holding SQL locks, then revalidate before growing.
-            tx.commit().await?;
-            match state.storage.head(true, &entry.r2_key).await {
-                Ok(_) => return Ok(entry),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")),
-            }
-            tx = crate::db::begin(state).await?;
-            limit = policy(&mut tx, target, product, StatusCode::CONFLICT).await?;
-            let current = locked_entry(&mut tx, target, product, &entry.id).await?;
-            if current.r2_key != entry.r2_key
-                || current.size != entry.size
-                || current.output != entry.output
-                || current.stored_at != entry.stored_at
-                || current.uploaded_at != entry.uploaded_at
-            {
-                return Err(busy("Upload changed; retry"));
-            }
-            Some(current)
-        }
-        None => None,
-    };
-    if limit.is_some_and(|n| size > n as u64) {
-        return Err(too_large());
-    }
-    // A new or growing reservation is a new upload. Replays returned above.
-    if let Some(limit) = limit {
-        crate::capacity::admit_upload(state, &mut tx, &target.org, limit).await?;
-    }
-    let staging = match product {
-        Compiler::Go => {
-            sqlx::query_as!(
-                StagingUsage,
-                r#"
-                SELECT
-                    COUNT(*) AS "count!",
-                    COALESCE(SUM(e.size), 0)::bigint AS "bytes!"
-                FROM go_entries e
-                JOIN caches c ON c.id = e.cache_id
-                WHERE c.org_id = $1
-                    AND e.uploaded_at IS NULL
-                    AND e.expires_at > NOW()
-                "#,
-                &target.org,
-            )
-            .fetch_one(&mut *tx)
-            .await?
-        }
-        Compiler::Sccache => {
-            sqlx::query_as!(
-                StagingUsage,
-                r#"
-                SELECT
-                    COUNT(*) AS "count!",
-                    COALESCE(SUM(e.size), 0)::bigint AS "bytes!"
-                FROM sccache_entries e
-                JOIN caches c ON c.id = e.cache_id
-                WHERE c.org_id = $1
-                    AND e.uploaded_at IS NULL
-                    AND e.expires_at > NOW()
-                "#,
-                &target.org,
-            )
-            .fetch_one(&mut *tx)
-            .await?
-        }
-    };
-    let additional = (size as i64).saturating_sub(existing.as_ref().map_or(0, |e| e.size));
-    if (existing.is_none() && staging.count >= 256)
-        || staging.bytes.saturating_add(additional) > limit.unwrap_or(1024 * 1024 * 1024)
-    {
-        return Err(busy("Upload staging is busy; retry"));
-    }
-    if let Some(mut entry) = existing {
-        match product {
-            Compiler::Go => {
-                sqlx::query!(
-                    "UPDATE go_entries SET size = $2 WHERE id = $1",
-                    &entry.id,
-                    size as i64,
-                )
-                .execute(&mut *tx)
+                Compiler::Sccache => {
+                    "DELETE FROM sccache_entries e \
+                     WHERE e.id = $1 \
+                         AND NOT EXISTS ( \
+                             SELECT 1 FROM caches c \
+                             WHERE c.id = $2 AND c.sccache_generation = $3 \
+                         ) \
+                         AND NOT EXISTS ( \
+                             SELECT 1 FROM eviction_logs l \
+                             WHERE l.cache_id = $2 AND l.product = 'sccache' AND l.key = $4 \
+                         )"
+                }
+            };
+            let retracted = sqlx::query(retract_sql)
+                .bind(&transfer.id)
+                .bind(target.cache_id)
+                .bind(&target.generation)
+                .bind(&target.action)
+                .execute(&state.pool)
                 .await?
+                .rows_affected();
+            if retracted > 0 {
+                let _ = state.storage.delete(true, &transfer.key).await;
+                return Err(error(StatusCode::CONFLICT, "Cache changed; retry"));
             }
-            Compiler::Sccache => {
-                sqlx::query!(
-                    "UPDATE sccache_entries SET size = $2 WHERE id = $1",
-                    &entry.id,
-                    size as i64,
-                )
-                .execute(&mut *tx)
-                .await?
-            }
-        };
-        entry.size = size as i64;
-        tx.commit().await?;
-        return Ok(entry);
-    }
-    let id = uuid::Uuid::now_v7().to_string();
-    let key = format!(
-        "{kind}/{}/{}/{action}/{id}",
-        target.cache_id, target.generation
-    );
-    let inserted = match product {
-        Compiler::Go => sqlx::query_as!(
-            Entry,
-            r#"
-            INSERT INTO go_entries AS e (
-                id,
-                cache_id,
-                generation,
-                action,
-                r2_key,
-                size,
-                expires_at,
-                output
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '1 hour', $7)
-            ON CONFLICT DO NOTHING
-            RETURNING
-                e.id,
-                e.cache_id,
-                e.generation,
-                e.r2_key,
-                e.size,
-                e.output,
-                e.stored_at,
-                e.uploaded_at,
-                e.expires_at,
-                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-            "#,
-            &id,
-            target.cache_id,
-            &target.generation,
-            action,
-            &key,
-            size as i64,
-            output,
-        )
-        .fetch_optional(&mut *tx)
-        .await?,
-        Compiler::Sccache => sqlx::query_as!(
-            Entry,
-            r#"
-            INSERT INTO sccache_entries AS e (
-                id,
-                cache_id,
-                generation,
-                action,
-                r2_key,
-                size,
-                expires_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '1 hour')
-            ON CONFLICT DO NOTHING
-            RETURNING
-                e.id,
-                e.cache_id,
-                e.generation,
-                e.r2_key,
-                e.size,
-                NULL::text AS output,
-                e.stored_at,
-                e.uploaded_at,
-                e.expires_at,
-                (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-            "#,
-            &id,
-            target.cache_id,
-            &target.generation,
-            action,
-            &key,
-            size as i64,
-        )
-        .fetch_optional(&mut *tx)
-        .await?,
-    };
-    let entry = match inserted {
-        Some(entry) => entry,
-        None => match product {
-            Compiler::Go => sqlx::query_as!(
-                Entry,
-                r#"
-                SELECT
-                    e.id,
-                    e.cache_id,
-                    e.generation,
-                    e.r2_key,
-                    e.size,
-                    e.output,
-                    e.stored_at,
-                    e.uploaded_at,
-                    e.expires_at,
-                    (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-                FROM go_entries e
-                WHERE e.cache_id = $1
-                    AND e.generation = $2
-                    AND e.action = $3
-                    AND e.expires_at > NOW()
-                FOR UPDATE OF e NOWAIT
-                "#,
-                target.cache_id,
-                &target.generation,
-                action,
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(lock_error)?,
-            Compiler::Sccache => sqlx::query_as!(
-                Entry,
-                r#"
-                SELECT
-                    e.id,
-                    e.cache_id,
-                    e.generation,
-                    e.r2_key,
-                    e.size,
-                    NULL::text AS output,
-                    e.stored_at,
-                    e.uploaded_at,
-                    e.expires_at,
-                    (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-                FROM sccache_entries e
-                WHERE e.cache_id = $1
-                    AND e.generation = $2
-                    AND e.action = $3
-                    AND e.expires_at > NOW()
-                FOR UPDATE OF e NOWAIT
-                "#,
-                target.cache_id,
-                &target.generation,
-                action,
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(lock_error)?,
+            // Publication never checks quota. Eviction follows the commit.
+            state.evictions.request(&target.org);
+            return Ok((StatusCode::CREATED, [("cache-control", "no-store")]).into_response());
         }
-        .ok_or_else(|| error(StatusCode::CONFLICT, "Action changed; retry"))?,
-    };
-    tx.commit().await?;
-    Ok(entry)
-}
 
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn locked_entry(
-    tx: &mut Transaction,
-    target: &Target,
-    product: Compiler,
-    id: &str,
-) -> Result<Entry, ApiError> {
-    let entry: Entry = crate::profile_future!(
-        async {
-            match product {
-                Compiler::Go => sqlx::query_as!(
-                    Entry,
-                    r#"
-                    SELECT
-                        e.id,
-                        e.cache_id,
-                        e.generation,
-                        e.r2_key,
-                        e.size,
-                        e.output,
-                        e.stored_at,
-                        e.uploaded_at,
-                        e.expires_at,
-                        (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-                    FROM go_entries e
-                    WHERE e.id = $1
-                    FOR UPDATE NOWAIT
-                    "#,
-                    id,
-                )
-                .fetch_optional(&mut **tx)
-                .await,
-                Compiler::Sccache => sqlx::query_as!(
-                    Entry,
-                    r#"
-                    SELECT
-                        e.id,
-                        e.cache_id,
-                        e.generation,
-                        e.r2_key,
-                        e.size,
-                        NULL::text AS output,
-                        e.stored_at,
-                        e.uploaded_at,
-                        e.expires_at,
-                        (e.last_accessed_at IS NULL OR e.last_accessed_at < NOW() - INTERVAL '5 minutes') AS "access_due!"
-                    FROM sccache_entries e
-                    WHERE e.id = $1
-                    FOR UPDATE NOWAIT
-                    "#,
-                    id,
-                )
-                .fetch_optional(&mut **tx)
-                .await,
-            }
-        },
-        label = "artifacts.entry_row_lock"
-    )
-    .await
-    .map_err(lock_error)?
-    .ok_or_else(|| busy("Upload expired; retry"))?;
-    if entry.cache_id != Some(target.cache_id)
-        || entry.generation != target.generation
-        || entry.expires_at <= Utc::now()
-    {
-        return Err(busy("Upload expired; retry"));
-    }
-    Ok(entry)
-}
-
-struct Transfer {
-    key: String,
-    stored_at: DateTime<Utc>,
-    created: bool,
-}
-
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn finish(
-    state: &AppState,
-    target: &Target,
-    product: Compiler,
-    expected: &Entry,
-    attempt: Option<Transfer>,
-) -> Result<Response, ApiError> {
-    let id = &expected.id;
-    let mut tx = crate::profile_future!(
-        crate::db::begin(state),
-        label = "artifacts.adopt_pool_begin"
-    )
-    .await?;
-    policy(&mut tx, target, product, StatusCode::SERVICE_UNAVAILABLE).await?;
-    let entry = locked_entry(&mut tx, target, product, id).await?;
-    let phase = entry.phase();
-    let won = phase == ArtifactPhase::Reserved;
-    let conflict = match product {
-        Compiler::Go => (entry.size != expected.size || entry.output != expected.output)
-            .then_some("Action already has a different output"),
-        Compiler::Sccache => (!matches!(phase, ArtifactPhase::Published(_))
-            && entry.size != expected.size)
-            .then_some("Upload in progress; retry"),
-    };
-    if !won && let Some(conflict) = conflict {
-        tx.rollback().await?;
-        if let Some(transfer) = &attempt
-            && transfer.key != entry.r2_key
-        {
+        if let Some(err) = check_policy_failure(&result) {
             let _ = state.storage.delete(true, &transfer.key).await;
+            return Err(err);
         }
-        return Err(error(StatusCode::CONFLICT, conflict));
-    }
-    if won {
-        let transfer = attempt
-            .as_ref()
-            .ok_or_else(|| busy("Upload changed; retry"))?;
-        match product {
-            Compiler::Go => {
-                sqlx::query!(
-                    r#"
-                    UPDATE go_entries
-                    SET
-                        r2_key = $2,
-                        stored_at = $3,
-                        size = $4,
-                        output = $5
-                    WHERE id = $1
-                    "#,
-                    id,
-                    &transfer.key,
-                    transfer.stored_at,
-                    expected.size,
-                    expected.output.as_deref(),
-                )
-                .execute(&mut *tx)
-                .await?
-            }
-            Compiler::Sccache => {
-                sqlx::query!(
-                    r#"
-                    UPDATE sccache_entries
-                    SET
-                        r2_key = $2,
-                        stored_at = $3,
-                        size = $4
-                    WHERE id = $1
-                    "#,
-                    id,
-                    &transfer.key,
-                    transfer.stored_at,
-                    expected.size,
-                )
-                .execute(&mut *tx)
-                .await?
-            }
+
+        let Some(existing) = fetch_entry_by_action(state, target, product).await? else {
+            continue;
         };
-    }
-    // If this acknowledgement is lost, keep the possibly adopted attempt.
-    // Reclamation of crash/cancellation orphans belongs to maintenance.
-    tx.commit().await?;
-    if !won
-        && let Some(transfer) = &attempt
-        && transfer.key != entry.r2_key
-    {
-        let _ = state.storage.delete(true, &transfer.key).await;
-    }
-    let mut tx = crate::profile_future!(
-        crate::db::begin(state),
-        label = "artifacts.publish_pool_begin"
-    )
-    .await?;
-    policy(&mut tx, target, product, StatusCode::SERVICE_UNAVAILABLE).await?;
-    let entry = locked_entry(&mut tx, target, product, id).await?;
-    let stored = match entry.phase() {
-        ArtifactPhase::Published(_) => None,
-        ArtifactPhase::Reserved => return Err(busy("Upload changed; retry")),
-        ArtifactPhase::Stored(stored) => Some(stored),
-    };
-    if let Some(stored) = stored {
-        match product {
-            Compiler::Go => {
-                sqlx::query!(
-                    r#"
-                    UPDATE go_entries
-                    SET
-                        uploaded_at = $2,
-                        expires_at = $2::timestamptz + INTERVAL '7 days'
-                    WHERE id = $1
-                    "#,
-                    id,
-                    stored,
-                )
-                .execute(&mut *tx)
-                .await?
+
+        if existing.expires_at <= Utc::now() {
+            let detach_sql = match product {
+                Compiler::Go => {
+                    "UPDATE go_entries SET cache_id = NULL WHERE id = $1 AND expires_at <= NOW()"
+                }
+                Compiler::Sccache => {
+                    "UPDATE sccache_entries SET cache_id = NULL WHERE id = $1 AND expires_at <= NOW()"
+                }
+            };
+            sqlx::query(detach_sql)
+                .bind(&existing.id)
+                .execute(&state.pool)
+                .await?;
+            continue;
+        }
+
+        match existing.phase() {
+            ArtifactPhase::Reserved => {
+                let adopted = match product {
+                    Compiler::Go => {
+                        sqlx::query(
+                            "UPDATE go_entries \
+                             SET r2_key = $2, \
+                                 stored_at = $3, \
+                                 uploaded_at = $3, \
+                                 expires_at = $3 + INTERVAL '7 days', \
+                                 size = $4, \
+                                 output = $5 \
+                             WHERE id = $1 \
+                                 AND cache_id = $6 \
+                                 AND generation = $7 \
+                                 AND stored_at IS NULL \
+                                 AND uploaded_at IS NULL \
+                                 AND expires_at > NOW()",
+                        )
+                        .bind(&existing.id)
+                        .bind(&transfer.key)
+                        .bind(transfer.stored_at)
+                        .bind(size)
+                        .bind(output.as_deref().unwrap_or_default())
+                        .bind(target.cache_id)
+                        .bind(&target.generation)
+                        .execute(&state.pool)
+                        .await?
+                        .rows_affected()
+                    }
+                    Compiler::Sccache => {
+                        sqlx::query(
+                            "UPDATE sccache_entries \
+                             SET r2_key = $2, \
+                                 stored_at = $3, \
+                                 uploaded_at = $3, \
+                                 expires_at = $3 + INTERVAL '7 days', \
+                                 size = $4 \
+                             WHERE id = $1 \
+                                 AND cache_id = $5 \
+                                 AND generation = $6 \
+                                 AND stored_at IS NULL \
+                                 AND uploaded_at IS NULL \
+                                 AND expires_at > NOW()",
+                        )
+                        .bind(&existing.id)
+                        .bind(&transfer.key)
+                        .bind(transfer.stored_at)
+                        .bind(size)
+                        .bind(target.cache_id)
+                        .bind(&target.generation)
+                        .execute(&state.pool)
+                        .await?
+                        .rows_affected()
+                    }
+                };
+                if adopted == 1 {
+                    state.evictions.request(&target.org);
+                    return Ok(
+                        (StatusCode::CREATED, [("cache-control", "no-store")]).into_response()
+                    );
+                }
+                continue;
             }
-            Compiler::Sccache => {
-                sqlx::query!(
-                    r#"
-                    UPDATE sccache_entries
-                    SET
-                        uploaded_at = $2,
-                        expires_at = $2::timestamptz + INTERVAL '7 days'
-                    WHERE id = $1
-                    "#,
-                    id,
-                    stored,
-                )
-                .execute(&mut *tx)
-                .await?
+            phase @ (ArtifactPhase::Stored(_) | ArtifactPhase::Published(_)) => {
+                if transfer.key != existing.r2_key {
+                    let _ = state.storage.delete(true, &transfer.key).await;
+                }
+                match product {
+                    Compiler::Go => {
+                        if existing.size != size || existing.output != output {
+                            return Err(error(
+                                StatusCode::CONFLICT,
+                                "Action already has a different output",
+                            ));
+                        }
+                    }
+                    Compiler::Sccache => {
+                        if !matches!(phase, ArtifactPhase::Published(_)) && existing.size != size {
+                            return Err(error(StatusCode::CONFLICT, "Upload in progress; retry"));
+                        }
+                    }
+                }
+                if let ArtifactPhase::Stored(stored_at) = phase {
+                    let _ = publish_existing(state, target, product, &existing.id, stored_at).await;
+                }
+                return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
             }
-        };
+        }
     }
-    tx.commit().await?;
-    // Publication never checks quota. Eviction follows the commit.
-    state.evictions.request(&target.org);
-    Ok((
-        if won && attempt.as_ref().is_some_and(|t| t.created) {
-            StatusCode::CREATED
-        } else {
-            StatusCode::NO_CONTENT
-        },
-        [("cache-control", "no-store")],
-    )
-        .into_response())
+
+    let _ = state.storage.delete(true, &transfer.key).await;
+    Err(busy("Upload changed; retry"))
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
+#[allow(clippy::too_many_arguments)]
 async fn upload(
     state: &AppState,
     target: &Target,
+    existing: Option<&Entry>,
     product: Compiler,
     action: &str,
     size: u64,
     output: Option<&str>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    let mut entry = reserve(state, target, product, action, size, output).await?;
+    if !target.public && !target.private_caches {
+        return Err(error(StatusCode::FORBIDDEN, PRIVATE_REFUSED));
+    }
+
+    // Fast path for already-published or legacy stored/reserved entries.
+    if let Some(entry) = existing {
+        match entry.phase() {
+            ArtifactPhase::Published(_) => {
+                consume_checked(body, size, output).await?;
+                if product == Compiler::Go
+                    && (entry.output.as_deref() != output || entry.size != size as i64)
+                {
+                    return Err(error(
+                        StatusCode::CONFLICT,
+                        "Action already has a different output",
+                    ));
+                }
+                return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
+            }
+            ArtifactPhase::Stored(stored_at) => {
+                match product {
+                    Compiler::Go => {
+                        consume_checked(body, size, output).await?;
+                        if entry.output.as_deref() != output || entry.size != size as i64 {
+                            return Err(error(
+                                StatusCode::CONFLICT,
+                                "Action already has a different output",
+                            ));
+                        }
+                    }
+                    Compiler::Sccache => {
+                        if entry.size != size as i64 {
+                            return Err(error(StatusCode::CONFLICT, "Upload in progress; retry"));
+                        }
+                        consume(body, size).await?;
+                    }
+                }
+                let owned = state.clone();
+                let target = target.clone();
+                let entry_id = entry.id.clone();
+                return state
+                    .tasks
+                    .spawn(crate::profile_future!(
+                        async move {
+                            publish_existing(&owned, &target, product, &entry_id, stored_at).await
+                        },
+                        label = "artifacts.publication"
+                    ))
+                    .await
+                    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Publication failed"))?;
+            }
+            ArtifactPhase::Reserved => {
+                // Only reached for pre-migration / legacy rows that already exist in DB.
+                // Never executed on new uploads.
+                match state.storage.head(true, &entry.r2_key).await {
+                    Ok(metadata) => {
+                        match product {
+                            Compiler::Go => {
+                                consume_checked(body, size, output).await?;
+                                if entry.output.as_deref() != output || entry.size != size as i64 {
+                                    return Err(error(
+                                        StatusCode::CONFLICT,
+                                        "Action already has a different output",
+                                    ));
+                                }
+                            }
+                            Compiler::Sccache => {
+                                if entry.size != size as i64 {
+                                    return Err(error(
+                                        StatusCode::CONFLICT,
+                                        "Upload in progress; retry",
+                                    ));
+                                }
+                                consume(body, size).await?;
+                            }
+                        }
+                        let owned = state.clone();
+                        let target = target.clone();
+                        let entry_id = entry.id.clone();
+                        let stored_at = metadata.last_modified;
+                        return state
+                            .tasks
+                            .spawn(crate::profile_future!(
+                                async move {
+                                    publish_existing(&owned, &target, product, &entry_id, stored_at)
+                                        .await
+                                },
+                                label = "artifacts.publication"
+                            ))
+                            .await
+                            .map_err(|_| {
+                                error(StatusCode::INTERNAL_SERVER_ERROR, "Publication failed")
+                            })?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"));
+                    }
+                }
+            }
+        }
+    }
+
+    // New upload: enforce retained capacity without taking row locks.
+    if let Some(limit) = target.storage_limit {
+        if size > limit as u64 {
+            return Err(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Artifact exceeds retained capacity",
+            ));
+        }
+        let mut tx = crate::db::begin(state).await?;
+        crate::capacity::admit_upload(state, &mut tx, &target.org, limit).await?;
+        drop(tx);
+    }
+
+    let id = uuid::Uuid::now_v7().to_string();
+    let key = format!(
+        "{}/{}/{}/{action}/{id}",
+        product.as_str(),
+        target.cache_id,
+        target.generation
+    );
     let length = || error(StatusCode::BAD_REQUEST, "Content length mismatch");
-    // A protocol that commits to an output ID has its bytes checked against it.
-    let checked = |digest: &str| match output {
-        Some(output) if output != digest => {
-            Err(error(StatusCode::BAD_REQUEST, "Artifact checksum mismatch"))
-        }
-        _ => Ok(()),
-    };
-    enum UploadAction {
-        Replay,
-        RecoverLegacy(DateTime<Utc>),
-        UploadAttempt,
-    }
-    let phase = entry.phase();
-    let upload_action = match phase {
-        ArtifactPhase::Stored(_) | ArtifactPhase::Published(_) => UploadAction::Replay,
-        ArtifactPhase::Reserved => match state.storage.head(true, &entry.r2_key).await {
-            Ok(metadata) => UploadAction::RecoverLegacy(metadata.last_modified),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UploadAction::UploadAttempt,
-            Err(_) => return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")),
-        },
-    };
-    let settled = !matches!(upload_action, UploadAction::UploadAttempt);
-    match product {
-        Compiler::Go => {
-            if settled && (entry.output.as_deref() != output || entry.size != size as i64) {
-                checked(&consume_hash(body, size).await.map_err(|_| length())?)?;
-                return Err(error(
-                    StatusCode::CONFLICT,
-                    "Action already has a different output",
-                ));
-            }
-        }
-        Compiler::Sccache => {
-            if !matches!(phase, ArtifactPhase::Published(_)) && settled && entry.size != size as i64
-            {
-                return Err(error(StatusCode::CONFLICT, "Upload in progress; retry"));
-            }
-        }
-    }
-    let attempt = match upload_action {
-        UploadAction::Replay => {
-            checked(&consume_hash(body, size).await.map_err(|_| length())?)?;
-            None
-        }
-        UploadAction::RecoverLegacy(stored_at) => {
-            checked(&consume_hash(body, size).await.map_err(|_| length())?)?;
-            Some(Transfer {
-                key: entry.r2_key.clone(),
-                stored_at,
-                created: false,
-            })
-        }
-        UploadAction::UploadAttempt => {
-            let key = format!(
-                "{}-attempt/{}/{}",
-                product.as_str(),
-                entry.id,
-                uuid::Uuid::now_v7()
-            );
-            // Attempts share a byte reservation, not an output commitment. The
-            // first verified transfer to be adopted fixes the output and size.
+
+    match output {
+        Some(expected) => {
             let digest = match state.storage.write_body(true, &key, body, size).await {
                 Ok(hash) => hash,
                 Err(e) => {
@@ -1213,27 +1137,51 @@ async fn upload(
                     });
                 }
             };
-            if let Err(mismatch) = checked(&digest) {
+            if digest != expected {
                 let _ = state.storage.delete(true, &key).await;
-                return Err(mismatch);
+                return Err(error(StatusCode::BAD_REQUEST, "Artifact checksum mismatch"));
             }
-            Some(Transfer {
-                key,
-                stored_at: Utc::now(),
-                created: true,
-            })
         }
+        None => {
+            if let Err(e) = state
+                .storage
+                .write_body_unhashed(true, &key, body, size)
+                .await
+            {
+                return Err(if e.status == StatusCode::BAD_REQUEST {
+                    length()
+                } else {
+                    e
+                });
+            }
+        }
+    }
+
+    let transfer = Transfer {
+        id,
+        key,
+        stored_at: Utc::now(),
     };
+
     // Publication is tracked independently of the client connection and drained
-    // on shutdown. Cancellation cannot remove a source after SQL adopts it.
+    // on shutdown. Cancellation cannot remove a source after SQL commits it.
     let owned = state.clone();
     let target = target.clone();
-    entry.size = size as i64;
-    entry.output = output.map(str::to_owned);
+    let owned_output = output.map(str::to_owned);
     state
         .tasks
         .spawn(crate::profile_future!(
-            async move { finish(&owned, &target, product, &entry, attempt).await },
+            async move {
+                commit_upload(
+                    &owned,
+                    &target,
+                    product,
+                    transfer,
+                    size as i64,
+                    owned_output,
+                )
+                .await
+            },
             label = "artifacts.publication"
         ))
         .await

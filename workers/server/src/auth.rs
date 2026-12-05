@@ -14,8 +14,106 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::{
+    cell::UnsafeCell,
+    collections::BTreeSet,
+    io::Read,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use subtle::ConstantTimeEq;
+use tokio::sync::mpsc;
+
+/// Lock-free coalescing flusher for API token `last_used_at` telemetry.
+/// Removes synchronous `FOR NO KEY UPDATE SKIP LOCKED` writes from the auth hot path.
+pub(crate) struct TokenUseMeter {
+    tx: mpsc::Sender<String>,
+    rx: UnsafeCell<Option<mpsc::Receiver<String>>>,
+    started: AtomicBool,
+}
+
+// SAFETY: `rx` is only ever taken once by the single winner of
+// `started.compare_exchange(false, true, AcqRel, Acquire)`.
+unsafe impl Sync for TokenUseMeter {}
+
+impl Default for TokenUseMeter {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(4096);
+        Self {
+            tx,
+            rx: UnsafeCell::new(Some(rx)),
+            started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TokenUseMeter {
+    pub(crate) fn record(&self, state: &AppState, jti: &str) {
+        let _ = self.tx.try_send(jti.to_owned());
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: We won the one-time `started` transition.
+            let rx = unsafe { (*self.rx.get()).take() };
+            if let Some(rx) = rx {
+                let owned = state.clone();
+                state.tasks.spawn(async move {
+                    drain_token_uses(owned, rx).await;
+                });
+            }
+        }
+    }
+}
+
+async fn flush_token_uses(pool: &sqlx::PgPool, batch: Vec<String>) {
+    if batch.is_empty() {
+        return;
+    }
+    if sqlx::query(
+        "UPDATE api_tokens \
+         SET last_used_at = NOW() \
+         WHERE jti = ANY($1::text[]) \
+             AND (last_used_at IS NULL OR last_used_at <= NOW() - INTERVAL '5 minutes')",
+    )
+    .bind(&batch)
+    .execute(pool)
+    .await
+    .is_err()
+    {
+        tracing::warn!("Token usage telemetry failed");
+    }
+}
+
+async fn drain_token_uses(state: AppState, mut rx: mpsc::Receiver<String>) {
+    let stop = state.shutdown_token();
+    loop {
+        let first = tokio::select! {
+            biased;
+            item = rx.recv() => match item {
+                Some(jti) => jti,
+                None => break,
+            },
+            _ = stop.cancelled() => {
+                if let Ok(jti) = rx.try_recv() {
+                    let mut set = BTreeSet::new();
+                    set.insert(jti);
+                    while let Ok(next) = rx.try_recv() {
+                        set.insert(next);
+                    }
+                    flush_token_uses(&state.pool, set.into_iter().collect()).await;
+                }
+                break;
+            }
+        };
+        let mut set = BTreeSet::new();
+        set.insert(first);
+        while let Ok(next) = rx.try_recv() {
+            set.insert(next);
+        }
+        flush_token_uses(&state.pool, set.into_iter().collect()).await;
+    }
+}
 
 use crate::{
     AppState,
@@ -199,44 +297,50 @@ async fn token(
     proof: TokenProof<'_>,
     read: bool,
 ) -> Result<Principal, ApiError> {
+    #[derive(sqlx::FromRow)]
+    struct TokenRow {
+        org: String,
+        secret_hash: Option<String>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        live: bool,
+        usage_due: bool,
+        permissions: Vec<String>,
+        cache_ids: Vec<i32>,
+        patterns: Vec<String>,
+    }
+    // Single LEFT JOIN + filtered array aggregation avoids 3 correlated subqueries per request.
     let row = crate::profile_future!(
-        sqlx::query!(
+        sqlx::query_as::<_, TokenRow>(
             r#"
             SELECT
-                COALESCE(t.org_id, 'default') AS "org!",
+                COALESCE(t.org_id, 'default') AS org,
                 t.secret_hash,
                 t.expires_at,
-                -- Expiry allows the clock skew JWT verification always has.
                 t.revoked_at IS NULL
                     AND (t.expires_at IS NULL OR t.expires_at > NOW() - INTERVAL '60 seconds')
-                    AS "live!",
+                    AS live,
                 t.last_used_at IS NULL OR t.last_used_at <= NOW() - INTERVAL '5 minutes'
-                    AS "usage_due!",
-                ARRAY(
-                    SELECT p.permission
-                    FROM token_permissions p
-                    WHERE p.token_jti = t.jti
-                    ORDER BY p.position
-                ) AS "permissions!",
-                ARRAY(
-                    SELECT tc.cache_id
-                    FROM token_caches tc
-                    WHERE tc.token_jti = t.jti
-                        AND tc.cache_id IS NOT NULL
-                    ORDER BY tc.id
-                ) AS "cache_ids!: Vec<i32>",
-                ARRAY(
-                    SELECT tc.pattern
-                    FROM token_caches tc
-                    WHERE tc.token_jti = t.jti
-                        AND tc.pattern IS NOT NULL
-                    ORDER BY tc.id
-                ) AS "patterns!: Vec<String>"
+                    AS usage_due,
+                COALESCE(p.permissions, ARRAY[]::text[]) AS permissions,
+                COALESCE(c.cache_ids, ARRAY[]::int4[]) AS cache_ids,
+                COALESCE(c.patterns, ARRAY[]::text[]) AS patterns
             FROM api_tokens t
+            LEFT JOIN LATERAL (
+                SELECT ARRAY_AGG(tp.permission ORDER BY tp.position) AS permissions
+                FROM token_permissions tp
+                WHERE tp.token_jti = t.jti
+            ) p ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT
+                    ARRAY_AGG(tc.cache_id ORDER BY tc.id) FILTER (WHERE tc.cache_id IS NOT NULL) AS cache_ids,
+                    ARRAY_AGG(tc.pattern ORDER BY tc.id) FILTER (WHERE tc.pattern IS NOT NULL) AS patterns
+                FROM token_caches tc
+                WHERE tc.token_jti = t.jti
+            ) c ON TRUE
             WHERE t.jti = $1
             "#,
-            id,
         )
+        .bind(id)
         .fetch_optional(&state.pool),
         label = "auth.token_sql"
     )
@@ -259,7 +363,7 @@ async fn token(
         return Err(rejected());
     };
     if row.usage_due {
-        record_use(state, id).await;
+        state.token_uses.record(state, id);
     }
     let principal = Principal::ApiToken(ApiToken {
         id: id.to_owned(),
@@ -280,37 +384,6 @@ async fn token(
     #[cfg(feature = "observability")]
     crate::observability::identity(&principal, None);
     Ok(principal)
-}
-
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn record_use(state: &AppState, id: &str) {
-    // Await bounded pool work; never spawn an unbounded task per request.
-    // Telemetry is best-effort and the predicate limits actual writes.
-    // A finalization or publication holds this row shared until it commits;
-    // skip the stamp rather than park a connection behind it.
-    if crate::profile_future!(
-        sqlx::query!(
-            r#"
-            UPDATE api_tokens
-            SET last_used_at = NOW()
-            WHERE jti = (
-                SELECT jti
-                FROM api_tokens
-                WHERE jti = $1
-                    AND (last_used_at IS NULL OR last_used_at <= NOW() - INTERVAL '5 minutes')
-                FOR NO KEY UPDATE SKIP LOCKED
-            )
-            "#,
-            id,
-        )
-        .execute(&state.pool),
-        label = "auth.record_use_sql"
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("Token usage telemetry failed");
-    }
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -365,6 +438,16 @@ async fn org_key(state: &AppState, rest: &str) -> Result<Principal, ApiError> {
 async fn principal(state: &AppState, credential: &str, read: bool) -> Result<Principal, ApiError> {
     let rejected = || auth_error(StatusCode::UNAUTHORIZED, read);
     let config = &state.config;
+    // Fast-path opaque API tokens before hashing `admin_secret` on every request.
+    if let Some(rest) = credential.strip_prefix(TOKEN_PREFIX)
+        && !config.admin_secret.starts_with(TOKEN_PREFIX)
+    {
+        let (id, secret) = rest.split_once('_').ok_or_else(rejected)?;
+        if uuid::Uuid::try_parse(id).is_err() || secret.is_empty() || secret.len() > 128 {
+            return Err(rejected());
+        }
+        return token(state, id, TokenProof::Secret(secret), read).await;
+    }
     if !config.admin_secret.is_empty() && equal_secret(credential, &config.admin_secret) {
         return Ok(Principal::Operator);
     }

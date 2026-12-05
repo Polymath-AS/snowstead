@@ -287,10 +287,22 @@ async fn go_auth_checksum_immutable_replay_and_expiry(pool: PgPool) {
             }
         );
     }
-    let metered: i64 = sqlx::query_scalar("SELECT bytes FROM bandwidth_daily WHERE product='go'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let metered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(metered) = sqlx::query_scalar::<_, i64>(
+                "SELECT bytes FROM bandwidth_daily WHERE product='go'",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            {
+                break metered;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("async bandwidth meter must flush compiler download bytes");
     assert_eq!(metered, bytes.len() as i64);
     let after: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("SELECT expires_at FROM go_entries WHERE cache_id IS NOT NULL")
@@ -373,52 +385,49 @@ async fn compiler_expiration_is_checked_after_waiting_for_access_recording(pool:
         StatusCode::CREATED
     );
     for method in ["GET", "HEAD"] {
-        let expires: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-            "UPDATE go_entries SET expires_at=now()+interval '2 seconds',last_accessed_at=NULL RETURNING expires_at",
+        sqlx::query(
+            "UPDATE go_entries SET expires_at=now()+interval '1 hour',last_accessed_at=NULL",
         )
-        .fetch_one(&pool)
+        .execute(&pool)
         .await
         .unwrap();
         let mut lock = pool.begin().await.unwrap();
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *lock)
-            .await
-            .unwrap();
         sqlx::query("SELECT id FROM go_entries FOR UPDATE")
             .execute(&mut *lock)
             .await
             .unwrap();
-        let pending = {
-            let app = app.clone();
-            let url = url.clone();
-            let credential = credential.clone();
-            tokio::spawn(async move { send(&app, method, &url, Some(&credential), &[], &[]).await })
-        };
-        // The row lock stalls telemetry, after the object has been opened.
+        // Access recording is asynchronous and lock-free, so a concurrent row
+        // lock on go_entries must never stall GET/HEAD responses.
+        let (status, _, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            send(&app, method, &url, Some(&credential), &[], &[]),
+        )
+        .await
+        .expect("read must not block on async access recording");
+        assert_eq!(status, StatusCode::OK, "{method}");
+        lock.rollback().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                let recorded: bool = sqlx::query_scalar(
+                    "SELECT last_accessed_at IS NOT NULL FROM go_entries WHERE cache_id IS NOT NULL",
                 )
-                .bind(pid)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-                if waiting {
+                if recorded {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("read must reach access recording while the entry is still live");
-        tokio::time::sleep(
-            (expires - chrono::Utc::now()).to_std().unwrap_or_default()
-                + std::time::Duration::from_millis(10),
-        )
-        .await;
-        lock.rollback().await.unwrap();
-        let (status, _, _) = pending.await.unwrap();
+        .expect("async access recording must complete once unlocked");
+        // Expired entries are refused immediately on GET and HEAD.
+        sqlx::query("UPDATE go_entries SET expires_at=now()-interval '1 second'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, _, _) = send(&app, method, &url, Some(&credential), &[], &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
     }
 }

@@ -1,8 +1,10 @@
 //! Behaviour every cache protocol shares. Nix, Go, sccache, and Bazel keep
 //! only their wire grammar; names, callers, preconditions, and request limits
 //! are decided here.
+use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use tokio::sync::mpsc;
 
 use axum::{
     body::Body,
@@ -165,23 +167,36 @@ pub(crate) async fn authorize_protocol(
     Ok(())
 }
 
-/// Coalesces concurrent private-transfer bandwidth counts into a single
-/// tracked background flusher per `AppState`, avoiding row-lock convoys on
-/// `bandwidth_daily` when many downloads hit the same cache concurrently.
-#[derive(Default)]
+/// Lock-free coalescing bandwidth meter backed by a bounded `tokio::sync::mpsc`
+/// channel and a single background flusher task per `AppState`, avoiding both
+/// in-process mutex contention and `bandwidth_daily` row-lock convoys.
 pub(crate) struct BandwidthMeter {
-    state: Mutex<MeterState>,
+    tx: mpsc::Sender<BandwidthEvent>,
+    rx: UnsafeCell<Option<mpsc::Receiver<BandwidthEvent>>>,
+    started: AtomicBool,
 }
 
-#[derive(Default)]
-struct MeterState {
-    pending: BTreeMap<(String, i32, &'static str), i64>,
-    flushing: bool,
+type BandwidthEvent = (String, i32, &'static str, i64);
+
+// SAFETY: `rx` is only ever accessed once by the single winner of
+// `started.compare_exchange(false, true, AcqRel, Acquire)`, and moved into the
+// single background flusher task.
+unsafe impl Sync for BandwidthMeter {}
+
+impl Default for BandwidthMeter {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(8192);
+        Self {
+            tx,
+            rx: UnsafeCell::new(Some(rx)),
+            started: AtomicBool::new(false),
+        }
+    }
 }
 
 impl BandwidthMeter {
-    /// Accumulate `bytes` for `(org, cache_id, product)` and ensure a single
-    /// tracked background flush is running.
+    /// Accumulate `bytes` for `(org, cache_id, product)` without locking and
+    /// ensure the single tracked background flusher is running.
     pub(crate) fn record(
         &self,
         state: &AppState,
@@ -196,105 +211,116 @@ impl BandwidthMeter {
         if delta <= 0 {
             return;
         }
-        let start_flusher = self.enqueue(org, cache_id, product, delta);
-        if !start_flusher {
-            return;
-        }
-        let owned = state.clone();
-        state.tasks.spawn(async move {
-            owned.bandwidth.drain_loop(&owned).await;
-        });
-    }
-
-    fn enqueue(&self, org: &str, cache_id: i32, product: &'static str, delta: i64) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (org.to_owned(), cache_id, product);
-        let entry = guard.pending.entry(key).or_insert(0);
-        *entry = entry.saturating_add(delta);
-        if guard.flushing {
-            false
-        } else {
-            guard.flushing = true;
-            true
-        }
-    }
-
-    fn take_batch(&self) -> Option<Vec<(String, i32, &'static str, i64)>> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.pending.is_empty() {
-            guard.flushing = false;
-            return None;
-        }
-        let pending = std::mem::take(&mut guard.pending);
-        Some(
-            pending
-                .into_iter()
-                .map(|((org, cache_id, product), bytes)| (org, cache_id, product, bytes))
-                .collect(),
-        )
-    }
-
-    async fn drain_loop(&self, state: &AppState) {
-        while let Some(batch) = self.take_batch() {
-            let mut orgs = Vec::with_capacity(batch.len());
-            let mut caches = Vec::with_capacity(batch.len());
-            let mut products = Vec::with_capacity(batch.len());
-            let mut bytes = Vec::with_capacity(batch.len());
-            for (org, cache_id, product, count) in batch {
-                orgs.push(org);
-                caches.push(cache_id);
-                products.push(product);
-                bytes.push(count);
-            }
-            // Rows are already sorted by (org_id, cache_id, product) from BTreeMap,
-            // so concurrent flushes across replicas lock rows in identical order.
-            if sqlx::query(
-                "INSERT INTO bandwidth_daily (org_id, cache_id, product, day, bytes) \
-                 SELECT org_id, cache_id, product, (NOW() AT TIME ZONE 'UTC')::date, bytes \
-                 FROM UNNEST($1::text[], $2::int4[], $3::text[], $4::bigint[]) \
-                     AS t(org_id, cache_id, product, bytes) \
-                 ON CONFLICT (org_id, cache_id, product, day) \
-                 DO UPDATE SET bytes = bandwidth_daily.bytes + EXCLUDED.bytes",
-            )
-            .bind(&orgs)
-            .bind(&caches)
-            .bind(&products)
-            .bind(&bytes)
-            .execute(&state.pool)
-            .await
-            .is_err()
-            {
-                tracing::warn!("Recording Nix bandwidth failed");
+        let _ = self.tx.try_send((org.to_owned(), cache_id, product, delta));
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: We won the one-time `started` transition, so no other
+            // thread can access `self.rx`.
+            let rx = unsafe { (*self.rx.get()).take() };
+            if let Some(rx) = rx {
+                let owned = state.clone();
+                state.tasks.spawn(async move {
+                    drain_bandwidth(owned, rx).await;
+                });
             }
         }
     }
 }
 
-/// Single-flight background compactor that folds `nix_cache_usage_deltas` into
-/// `caches(path_count, size)` after publication commits.
+fn coalesce_bandwidth(
+    first: BandwidthEvent,
+    rx: &mut mpsc::Receiver<BandwidthEvent>,
+) -> Vec<BandwidthEvent> {
+    let mut pending: BTreeMap<(String, i32, &'static str), i64> = BTreeMap::new();
+    let mut insert = |(org, cache_id, product, delta): BandwidthEvent| {
+        let entry = pending.entry((org, cache_id, product)).or_insert(0);
+        *entry = entry.saturating_add(delta);
+    };
+    insert(first);
+    while let Ok(ev) = rx.try_recv() {
+        insert(ev);
+    }
+    pending
+        .into_iter()
+        .map(|((org, cache_id, product), bytes)| (org, cache_id, product, bytes))
+        .collect()
+}
+
+async fn flush_bandwidth_batch(pool: &sqlx::PgPool, batch: Vec<BandwidthEvent>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut orgs = Vec::with_capacity(batch.len());
+    let mut caches = Vec::with_capacity(batch.len());
+    let mut products = Vec::with_capacity(batch.len());
+    let mut bytes = Vec::with_capacity(batch.len());
+    for (org, cache_id, product, count) in batch {
+        orgs.push(org);
+        caches.push(cache_id);
+        products.push(product);
+        bytes.push(count);
+    }
+    // Rows are sorted by (org_id, cache_id, product) from BTreeMap, so concurrent
+    // flushes across replicas update rows in identical order.
+    if sqlx::query(
+        "INSERT INTO bandwidth_daily (org_id, cache_id, product, day, bytes) \
+         SELECT org_id, cache_id, product, (NOW() AT TIME ZONE 'UTC')::date, bytes \
+         FROM UNNEST($1::text[], $2::int4[], $3::text[], $4::bigint[]) \
+             AS t(org_id, cache_id, product, bytes) \
+         ON CONFLICT (org_id, cache_id, product, day) \
+         DO UPDATE SET bytes = bandwidth_daily.bytes + EXCLUDED.bytes",
+    )
+    .bind(&orgs)
+    .bind(&caches)
+    .bind(&products)
+    .bind(&bytes)
+    .execute(pool)
+    .await
+    .is_err()
+    {
+        tracing::warn!("Recording cache bandwidth failed");
+    }
+}
+
+async fn drain_bandwidth(state: AppState, mut rx: mpsc::Receiver<BandwidthEvent>) {
+    let stop = state.shutdown_token();
+    loop {
+        let first = tokio::select! {
+            biased;
+            item = rx.recv() => match item {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = stop.cancelled() => {
+                if let Ok(ev) = rx.try_recv() {
+                    let batch = coalesce_bandwidth(ev, &mut rx);
+                    flush_bandwidth_batch(&state.pool, batch).await;
+                }
+                break;
+            }
+        };
+        let batch = coalesce_bandwidth(first, &mut rx);
+        flush_bandwidth_batch(&state.pool, batch).await;
+    }
+}
+
+const COMPACTOR_IDLE: u8 = 0;
+const COMPACTOR_RUNNING: u8 = 1;
+const COMPACTOR_AGAIN: u8 = 2;
+
+/// Lock-free single-flight background compactor that folds `nix_cache_usage_deltas`
+/// into `caches(path_count, size)` after publication commits.
 #[derive(Default)]
 pub(crate) struct TotalsCompactor {
-    state: Mutex<CompactorState>,
-}
-
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-enum CompactorState {
-    #[default]
-    Idle,
-    Running {
-        again: bool,
-    },
+    state: AtomicU8,
 }
 
 impl TotalsCompactor {
     /// Request a background compaction pass. Coalesces concurrent wakes into at
-    /// most one running task plus one trailing pass.
+    /// most one running task plus one trailing pass using atomic CAS.
     pub(crate) fn wake(&self, state: &AppState) {
         if !self.request_run() {
             return;
@@ -306,35 +332,63 @@ impl TotalsCompactor {
     }
 
     fn request_run(&self) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
-            CompactorState::Idle => {
-                *guard = CompactorState::Running { again: false };
-                true
-            }
-            CompactorState::Running { ref mut again } => {
-                *again = true;
-                false
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                COMPACTOR_IDLE => {
+                    match self.state.compare_exchange_weak(
+                        COMPACTOR_IDLE,
+                        COMPACTOR_RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(next) => current = next,
+                    }
+                }
+                COMPACTOR_RUNNING => {
+                    match self.state.compare_exchange_weak(
+                        COMPACTOR_RUNNING,
+                        COMPACTOR_AGAIN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return false,
+                        Err(next) => current = next,
+                    }
+                }
+                _ => return false,
             }
         }
     }
 
     fn finish_turn(&self) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
-            CompactorState::Running { again: true } => {
-                *guard = CompactorState::Running { again: false };
-                true
-            }
-            CompactorState::Running { again: false } | CompactorState::Idle => {
-                *guard = CompactorState::Idle;
-                false
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                COMPACTOR_AGAIN => {
+                    match self.state.compare_exchange_weak(
+                        COMPACTOR_AGAIN,
+                        COMPACTOR_RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(next) => current = next,
+                    }
+                }
+                COMPACTOR_RUNNING => {
+                    match self.state.compare_exchange_weak(
+                        COMPACTOR_RUNNING,
+                        COMPACTOR_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return false,
+                        Err(next) => current = next,
+                    }
+                }
+                _ => return false,
             }
         }
     }
@@ -405,13 +459,14 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_meter_coalesces_in_sorted_order_and_returns_to_idle() {
-        let meter = BandwidthMeter::default();
-        assert!(meter.enqueue("org_b", 2, "nix", 100));
-        assert!(!meter.enqueue("org_a", 1, "nix", 40));
-        assert!(!meter.enqueue("org_b", 2, "nix", 25));
+    fn bandwidth_meter_coalesces_in_sorted_order() {
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(("org_b".to_owned(), 2, "nix", 100)).unwrap();
+        tx.try_send(("org_a".to_owned(), 1, "nix", 40)).unwrap();
+        tx.try_send(("org_b".to_owned(), 2, "nix", 25)).unwrap();
 
-        let batch = meter.take_batch().expect("first batch");
+        let first = rx.try_recv().unwrap();
+        let batch = coalesce_bandwidth(first, &mut rx);
         assert_eq!(
             batch,
             vec![
@@ -419,10 +474,7 @@ mod tests {
                 ("org_b".to_owned(), 2, "nix", 125),
             ]
         );
-        // Second take observes empty map and transitions flushing -> false.
-        assert!(meter.take_batch().is_none());
-        // Next enqueue starts a new flusher.
-        assert!(meter.enqueue("org_a", 1, "nix", 7));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

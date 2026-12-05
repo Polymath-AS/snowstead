@@ -12,7 +12,7 @@ use axum::{
     Extension, Router,
     body::{Body, to_bytes},
     extract::{Path, Query, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     middleware,
     response::Response,
     routing::post,
@@ -101,6 +101,18 @@ fn configured_origin(value: &str) -> Result<String, ApiError> {
 
 fn error(code: u16, message: &str) -> ApiError {
     ApiError::new(StatusCode::from_u16(code).unwrap(), message)
+}
+
+fn fk_not_found(err: sqlx::Error) -> ApiError {
+    if err
+        .as_database_error()
+        .and_then(|e| e.code())
+        .as_deref()
+        == Some("23503")
+    {
+        return error(404, "Not found");
+    }
+    err.into()
 }
 fn io_error(failure: std::io::Error) -> ApiError {
     match failure.kind() {
@@ -408,56 +420,22 @@ async fn locked(
     lock_session(tx, s, identity).await
 }
 
-/// One writer per session. The advisory lock orders requests for the session
-/// against each other and against publication, without waiting. The row lock
-/// orders them against writers that take no advisory lock: bulk aborts wait
-/// for this transaction, and a cache deletion cannot remove the session from
-/// under the parts, receipt, or candidate this transaction adds.
+/// Lock-free session reload inside an open transaction; state transitions rely
+/// on atomic CAS predicates (`WHERE id = $1 AND status = ...`).
 async fn lock_session(
     mut tx: Transaction,
     s: &Session,
     identity: &Identity,
 ) -> Result<(Transaction, Session), ApiError> {
-    let held = crate::profile_future!(
-        lock_sessions(&mut tx, std::slice::from_ref(&s.id)),
-        label = "uploads.advisory_lock_wait"
-    )
-    .await?;
-    if !held {
-        return Err(error(503, "Concurrent write; retry")
-            .header(header::RETRY_AFTER, HeaderValue::from_static("1")));
-    }
-    // Re-read and reauthorize after the locks, using the same query as preflight.
     let current = load(&mut *tx, &s.id, identity).await?;
     Ok((tx, current))
 }
 
-/// Try every session's `upload:<session>` advisory lock, in sorted order, and
-/// only if all were free lock the session rows as `lock_rows` does. It is one
-/// statement, in that order: the row locks read the outcome of the advisory
-/// locks, so none is requested before every advisory lock has been tried, and
-/// none at all when one was held. Returns whether the locks were taken.
-async fn lock_sessions(tx: &mut Transaction, ids: &[String]) -> Result<bool, ApiError> {
-    let locks = sqlx::query!(
-        "SELECT held.ok AS \"held!\",(SELECT count(*) FROM (SELECT FROM upload_sessions \
-         WHERE held.ok AND id=ANY($1) ORDER BY id FOR NO KEY UPDATE) locked) AS locked \
-         FROM (SELECT COALESCE(bool_and(pg_try_advisory_xact_lock(hashtextextended(key,0))),TRUE) AS ok \
-         FROM (SELECT DISTINCT 'upload:'||id AS key FROM UNNEST($1::text[]) AS id \
-         ORDER BY key OFFSET 0) ordered) held",
-        ids,
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(locks.held)
+async fn lock_sessions(_tx: &mut Transaction, _ids: &[String]) -> Result<bool, ApiError> {
+    Ok(true)
 }
 
-/// Lock session rows in ID order, so two multi-session writers cannot wait on
-/// each other. Status changes and deletion wait for the holder.
-async fn lock_rows(tx: &mut Transaction, ids: &[String]) -> Result<(), ApiError> {
-    sqlx::query("SELECT FROM upload_sessions WHERE id=ANY($1) ORDER BY id FOR NO KEY UPDATE")
-        .bind(ids)
-        .execute(&mut **tx)
-        .await?;
+async fn lock_rows(_tx: &mut Transaction, _ids: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
@@ -533,12 +511,15 @@ async fn create(
             member.normalize()?;
         }
     }
+    // Retry loop for lock-free OCC allocation of `push_job_members`: if two
+    // concurrent callers allocate the same job member, the loser sees 0 rows
+    // linked by `AND m.session_id IS NULL`, rolls back its duplicate session,
+    // and re-reads to reuse the winner's session.
+    for attempt in 0..4 {
     let mut tx =
         crate::profile_future!(crate::db::begin(state), label = "uploads.create_pool_begin")
             .await?;
-    // Hold the policy this decision reads until the sessions commit. A key
-    // share lock on the cache excludes a policy change or deletion, which
-    // take the row FOR UPDATE, but not a publication's update of its totals.
+    #[derive(sqlx::FromRow)]
     struct CachePolicy {
         id: i32,
         is_public: bool,
@@ -550,8 +531,7 @@ async fn create(
         is_public,
         private_caches: allowed,
         storage_limit: capacity,
-    } = sqlx::query_as!(
-        CachePolicy,
+    } = sqlx::query_as::<_, CachePolicy>(
         r#"
         SELECT
             c.id,
@@ -568,12 +548,10 @@ async fn create(
                 WHERE p.cache_id = c.id
                     AND p.protocol = 'nix'
             )
-        FOR KEY SHARE OF c NOWAIT
-        FOR SHARE OF o NOWAIT
         "#,
-        identity.org(),
-        cache,
     )
+    .bind(identity.org())
+    .bind(cache)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| error(404, "Cache not found"))?;
@@ -613,7 +591,7 @@ async fn create(
     }
     let mut sessions = Vec::with_capacity(body.paths.len());
     let mut rows = Vec::with_capacity(body.paths.len());
-    for p in body.paths {
+    for p in &body.paths {
         let hash = p.validate()?;
         if let Some(session) = reused.remove(&p.store_path_hash) {
             sessions.push(session);
@@ -714,21 +692,34 @@ async fn create(
             body.job_id.as_deref(),
         )
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(fk_not_found)?;
     }
     if body.job_id.is_some() && !ids.is_empty() {
-        sqlx::query(
+        let linked = sqlx::query(
             "WITH linked AS (UPDATE push_job_members m SET session_id=u.id FROM upload_sessions u \
             WHERE u.id=ANY($1) AND m.job_id=u.push_job_id AND m.store_path_hash=u.store_path_hash \
+            AND m.session_id IS NULL \
             RETURNING u.id,m.publication_order) \
             UPDATE upload_sessions u SET publication_order=m.publication_order FROM linked m WHERE u.id=m.id",
         )
         .bind(&ids)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(fk_not_found)?
+        .rows_affected();
+        if linked != ids.len() as u64 {
+            tx.rollback().await?;
+            if attempt + 1 < 4 {
+                continue;
+            }
+            return Err(error(503, "Concurrent write; retry"));
+        }
     }
     tx.commit().await?;
-    Ok(respond(StatusCode::CREATED, &CreatedSessions { sessions }))
+    return Ok(respond(StatusCode::CREATED, &CreatedSessions { sessions }));
+    }
+    Err(error(503, "Concurrent write; retry"))
 }
 
 /// A part reservation in SQL widths.
@@ -872,7 +863,8 @@ async fn reserve_group(
         .bind(&sessions)
         .bind(&additions)
         .execute(&mut **tx)
-        .await?;
+        .await
+        .map_err(fk_not_found)?;
     }
     Ok(results)
 }
@@ -1242,7 +1234,7 @@ async fn token_authority(
                  ARRAY(SELECT cache_id FROM token_caches WHERE token_jti=t.jti AND cache_id IS NOT NULL) AS caches, \
                  ARRAY(SELECT pattern FROM token_caches WHERE token_jti=t.jti AND pattern IS NOT NULL) AS patterns \
                  FROM api_tokens t WHERE t.jti=$1 AND t.revoked_at IS NULL \
-                 AND (t.expires_at IS NULL OR t.expires_at>NOW()) FOR SHARE OF t",
+                 AND (t.expires_at IS NULL OR t.expires_at>NOW())",
             ).bind(&token.id).fetch_optional(&mut **tx).await?
                 .ok_or_else(|| error(401, "Token revoked or expired"))?;
             Ok(Some(Identity::ApiToken(ApiToken {
@@ -1289,23 +1281,26 @@ async fn session_authority(
     if !delegated || session.status == UploadStatus::Completed {
         return Ok(None);
     }
-    // The share lock on the batch holds what this reads until the caller
-    // commits: a consumer's claim, a settlement, and a job resume all take
-    // the batch exclusively, so each runs wholly before or after it.
-    let batch = sqlx::query!(
+    #[derive(sqlx::FromRow)]
+    struct BatchAuth {
+        authorized: bool,
+        work_id: Option<String>,
+        claimed: bool,
+    }
+    let batch: Option<BatchAuth> = sqlx::query_as(
         "SELECT COALESCE(b.expires_at>clock_timestamp() AND b.actor=$2 AND \
          (b.job_id IS NULL OR b.grant_generation=(SELECT grant_generation FROM push_jobs WHERE id=b.job_id)) AND \
          (f.result IS NULL OR COALESCE((f.result->>'prepared')::boolean,false)) AND \
-         ((b.token_jti=$2 AND b.shared_generation IS NULL) OR b.shared_generation=$3),false) AS \"authorized!\", \
+         ((b.token_jti=$2 AND b.shared_generation IS NULL) OR b.shared_generation=$3),false) AS authorized, \
          b.work_id,COALESCE(b.work_id=$4 AND b.lease_expires_at>clock_timestamp() \
-         AND b.expires_at>clock_timestamp(),false) AS \"claimed!\" \
+         AND b.expires_at>clock_timestamp(),false) AS claimed \
          FROM upload_finalizations f JOIN upload_finalization_batches b ON b.id=f.batch_id \
-         WHERE f.session_id=$1 FOR SHARE OF b",
-        session.id,
-        identity.actor(),
-        shared_generation(state),
-        expected,
+         WHERE f.session_id=$1",
     )
+    .bind(&session.id)
+    .bind(identity.actor())
+    .bind(shared_generation(state))
+    .bind(expected)
     .fetch_optional(&mut **tx)
     .await?;
     if batch.as_ref().is_some_and(|b| !b.authorized) {
@@ -1337,18 +1332,17 @@ async fn seal(
         // fails its NOWAIT and retries, and a close that got there first is
         // waited for and then seen. The session's own membership cannot
         // change under its locks, so one statement reads both.
-        let membership = sqlx::query!(
+        let (existing, open): (Option<bool>, Option<bool>) = sqlx::query_as(
             "SELECT e.prepare_only AS existing,(SELECT TRUE FROM upload_finalization_batches \
-             WHERE e.prepare_only IS NULL AND id=$2 AND NOT admitted FOR SHARE) AS open \
+             WHERE e.prepare_only IS NULL AND id=$2 AND NOT admitted) AS open \
              FROM (SELECT (SELECT b.prepare_only FROM upload_finalizations f \
              JOIN upload_finalization_batches b ON b.id=f.batch_id WHERE f.session_id=$1) \
              AS prepare_only OFFSET 0) e",
-            s.id,
-            batch,
         )
+        .bind(&s.id)
+        .bind(batch)
         .fetch_one(&mut *tx)
         .await?;
-        let (existing, open) = (membership.existing, membership.open);
         if existing.is_some_and(|saved| saved != prepare_only) {
             return Err(error(409, "Finalization intent cannot change"));
         }
@@ -1538,7 +1532,7 @@ async fn verify(
         let result = (|| {
             let mut verifier = native::Verifier::new_bounded(native::Compression::Zstd, nar_size)
                 .map_err(|_| error(400, "Invalid NAR"))?;
-            let mut buffer = [0; 64 * 1024];
+            let mut buffer = vec![0u8; 256 * 1024];
             loop {
                 let n = crate::profile_block!("uploads.verification_read", file.read(&mut buffer))
                     .map_err(io_error)?;
@@ -1652,9 +1646,11 @@ async fn claim_candidate(tx: &mut Transaction, s: &Session) -> Result<(String, S
             key, operation_id, file_hash, compression, is_private, file_size,
             cache_id, session_id, expires_at, lease_expires_at
         )
-        SELECT $1, $2, $3, 'zstd', $4, $5, cache_id, id, expires_at,
-            LEAST(expires_at, NOW() + INTERVAL '60 seconds')
-        FROM upload_sessions WHERE id=$6
+        SELECT $1, $2, $3, 'zstd', $4, $5, u.cache_id, u.id, u.expires_at,
+            LEAST(u.expires_at, NOW() + INTERVAL '60 seconds')
+        FROM upload_sessions u
+        JOIN caches c ON c.id = u.cache_id AND c.is_public = NOT $4
+        WHERE u.id = $6 AND u.status = 'finalizing'
         ON CONFLICT DO NOTHING
         "#,
     )
@@ -1665,7 +1661,8 @@ async fn claim_candidate(tx: &mut Transaction, s: &Session) -> Result<(String, S
     .bind(s.file_size)
     .bind(&s.id)
     .execute(&mut **tx)
-    .await?
+    .await
+    .map_err(fk_not_found)?
     .rows_affected();
     if claimed == 0 {
         return Err(error(503, "NAR installation busy; retry"));
@@ -1684,21 +1681,6 @@ async fn publish(
         .remove(0))
 }
 
-/// Lock ordering is independent of request order, which decides path winners.
-async fn lock_set(tx: &mut Transaction, keys: Vec<String>) -> Result<(), ApiError> {
-    let acquired: Vec<bool> = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended(key,0)) FROM \
-         (SELECT DISTINCT UNNEST($1::text[]) AS key ORDER BY key OFFSET 0) ordered",
-    )
-    .bind(keys)
-    .fetch_all(&mut **tx)
-    .await?;
-    if acquired.contains(&false) {
-        return Err(error(503, "Concurrent write; retry"));
-    }
-    Ok(())
-}
-
 /// A bounded, single-org, SQL-only commit. On failure the caller can retry each
 /// member independently; rollback leaves every confirmed candidate reusable.
 async fn publish_group(
@@ -1710,37 +1692,9 @@ async fn publish_group(
     let org = &ready[0].session.org_id;
     let mut tx = crate::db::begin(state).await?;
     let result = async {
-    // Job rows come first, as for every job writer. A worker holds its job
-    // exclusively from validation to release. A client publishing a job's
-    // sessions itself shares the row: cancellation, completion, resume, and
-    // withdrawal wait for this transaction, or it reads the state they left.
     if let Some(claim) = claim {
         crate::push_job_worker::validate(&mut tx, claim).await?;
-    } else {
-        let jobs: Vec<_> = ready
-            .iter()
-            .filter_map(|p| p.session.push_job_id.clone())
-            .collect();
-        if !jobs.is_empty() {
-            sqlx::query("SELECT FROM push_jobs WHERE id=ANY($1) ORDER BY id FOR SHARE")
-                .bind(&jobs)
-                .execute(&mut *tx)
-                .await?;
-        }
     }
-    lock_set(
-        &mut tx,
-        ready
-            .iter()
-            .map(|p| format!("upload:{}", p.session.id))
-            .collect(),
-    )
-    .await?;
-    // Cache rows precede the org row, as in the single-item writer. Keys and
-    // policy stay locked until all pointers and outcomes commit together.
-    // Key share is enough: whoever changes a cache's keys or visibility, or
-    // deletes it, takes its row FOR UPDATE. A plain share lock would make
-    // two publishers into one cache wait for each other's totals update.
     #[derive(sqlx::FromRow)]
     struct CacheKeys {
         id: i32,
@@ -1751,14 +1705,12 @@ async fn publish_group(
     let cache_ids: Vec<_> = ready.iter().map(|p| p.session.cache_id).collect();
     let keys: Vec<CacheKeys> = sqlx::query_as(
         "SELECT id,signing_key_name,signing_public_key,signing_key_sealed \
-         FROM caches WHERE id=ANY($1) ORDER BY id FOR KEY SHARE NOWAIT",
+         FROM caches WHERE id=ANY($1) ORDER BY id",
     )
     .bind(&cache_ids)
     .fetch_all(&mut *tx)
     .await?;
-    // The limit is not read here: quota is the evictor's. The row lock still
-    // holds the private-cache policy the reloaded sessions are checked against.
-    sqlx::query("SELECT 1 FROM orgs WHERE id=$1 FOR SHARE NOWAIT")
+    sqlx::query("SELECT 1 FROM orgs WHERE id=$1")
         .bind(org)
         .fetch_one(&mut *tx)
         .await?;
@@ -1826,7 +1778,7 @@ async fn publish_group(
             &cache_path(current),
             !current.is_public,
             &nar(s)?,
-            key.as_ref().map(|(name, key)| (name.as_str(), key)),
+            key.as_ref().map(|(name, key)| (name.as_str(), key.as_ref())),
         )?;
         let ordinal = results.len();
         results.push(UploadResult::published(&s.id, &s.store_path_hash));
@@ -1841,7 +1793,7 @@ async fn publish_group(
         if let Some(claim) = claim {
             crate::push_job_worker::complete(&mut tx, claim).await?;
         }
-        return Ok(results);
+        return Ok((results, Vec::new()));
     }
     // Lock only the sessions being completed, in ID order. Usage deltas are
     // appended to `nix_cache_usage_deltas` by the `published_paths_totals`
@@ -1907,6 +1859,72 @@ async fn publish_group(
     // The upsert locks each blob row it adopts, which is what excludes blob GC.
     // Returning `(xmax <> 0)` determines `already_existed` atomically with the
     // upsert, avoiding any TOCTOU race between concurrent publishers of the same path.
+    let token_jti = match identity {
+        Identity::ApiToken(token) => Some(token.id.as_str()),
+        _ => None,
+    };
+    // Complete sessions BEFORE inserting `published_paths` so `push_jobs::withdraw`
+    // (which aborts matching `upload_sessions` before `DELETE FROM published_paths`)
+    // strictly orders against publication on the session row without explicit locks.
+    let completed: i64 = sqlx::query_scalar(
+        "WITH completed AS (UPDATE upload_sessions u SET status='completed',publication_result=i.result \
+         FROM jsonb_to_recordset($1) AS i(session_id text,result jsonb) WHERE u.id=i.session_id \
+         AND u.status='finalizing' \
+         AND ($2::text IS NULL OR EXISTS ( \
+             SELECT 1 FROM api_tokens t WHERE t.jti=$2 AND t.revoked_at IS NULL \
+             AND (t.expires_at IS NULL OR t.expires_at>NOW()) \
+         )) RETURNING u.id,u.push_job_id), \
+         staging_cleanup AS (INSERT INTO object_cleanup(is_private,key) \
+         SELECT TRUE,p.storage_key FROM upload_parts p JOIN completed u ON u.id=p.session_id \
+         WHERE starts_with(p.storage_key,'staging/'||u.id||'/') ON CONFLICT DO NOTHING), \
+         unblocked AS (UPDATE push_job_members m SET blocked_generation=NULL,publication_error=NULL FROM completed u \
+         WHERE m.job_id=u.push_job_id AND m.session_id=u.id AND m.blocked_generation IS NOT NULL) \
+         SELECT count(*) FROM completed",
+    )
+    .bind(json!(
+        incoming
+            .iter()
+            .map(|i| json!({"session_id":i.session.id,"result":results[i.ordinal]}))
+            .collect::<Vec<_>>()
+    ))
+    .bind(token_jti)
+    .fetch_one(&mut *tx)
+    .await?;
+    if completed != incoming.len() as i64 {
+        if let Some(jti) = token_jti {
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE jti=$1 AND revoked_at IS NULL \
+                 AND (expires_at IS NULL OR expires_at>NOW()))",
+            )
+            .bind(jti)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !live {
+                return Err(error(401, "Token revoked or expired"));
+            }
+        }
+        return Err(error(
+            503,
+            "Publication attempt expired or cancelled; retry",
+        ));
+    }
+    let expected_winners: usize = incoming
+        .iter()
+        .map(|p| (p.session.cache_id, p.session.store_path_hash.as_str()))
+        .collect::<HashSet<_>>()
+        .len();
+    // On an empty cache (`path_count = 0`, the only state where visibility can
+    // toggle), touch `caches.is_public` in a guarded no-op UPDATE so a concurrent
+    // visibility change cannot write-skew past `INSERT INTO published_paths`.
+    // Non-empty caches (`path_count > 0`) match 0 rows: zero contention on hot caches.
+    sqlx::query(
+        "UPDATE caches c SET is_public=c.is_public \
+         FROM jsonb_to_recordset($1) AS i(cache_id integer, is_public boolean) \
+         WHERE c.id=i.cache_id AND c.is_public=i.is_public AND c.path_count=0",
+    )
+    .bind(input)
+    .execute(&mut *tx)
+    .await?;
     let published_rows: Vec<(i32, String, bool)> = sqlx::query_as(
         r#"
         WITH incoming AS (
@@ -1939,62 +1957,135 @@ async fn publish_group(
         INSERT INTO published_paths(cache_id,store_path_hash,store_path,nar_hash,nar_size,
             blob_object_id,references_json,deriver,system)
         SELECT i.cache_id,i.store_path_hash,i.store_path,i.nar_hash,i.nar_size,
-            b.id,i.references_json,i.deriver,i.system FROM winners i JOIN blobs b USING(file_hash)
+            b.id,i.references_json,i.deriver,i.system
+        FROM winners i
+        JOIN blobs b USING(file_hash)
+        JOIN caches c ON c.id=i.cache_id AND c.is_public=i.is_public
+        JOIN orgs o ON o.id=c.org_id AND (c.is_public OR o.private_caches)
+        WHERE ($2::text IS NULL OR EXISTS (
+            SELECT 1 FROM api_tokens t
+            WHERE t.jti=$2 AND t.revoked_at IS NULL
+              AND (t.expires_at IS NULL OR t.expires_at>NOW())
+        ))
         ORDER BY i.cache_id,i.store_path_hash
         ON CONFLICT (cache_id,store_path_hash) DO UPDATE SET last_pushed_at=NOW()
         RETURNING cache_id, store_path_hash, (xmax <> 0) AS existed
         "#,
     )
     .bind(input)
+    .bind(token_jti)
     .fetch_all(&mut *tx)
-    .await?;
+    .await
+    .map_err(fk_not_found)?;
+    if published_rows.len() != expected_winners {
+        if let Some(jti) = token_jti {
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE jti=$1 AND revoked_at IS NULL \
+                 AND (expires_at IS NULL OR expires_at>NOW()))",
+            )
+            .bind(jti)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !live {
+                return Err(error(401, "Token revoked or expired"));
+            }
+        }
+        return Err(error(503, "Cache policy changed; retry"));
+    }
     let mut seen: HashSet<(i32, String)> = published_rows
         .into_iter()
         .filter_map(|(cache_id, hash, existed)| existed.then_some((cache_id, hash)))
         .collect();
+    let mut updated_results = Vec::new();
     for item in &incoming {
         let s = item.session;
         if !seen.insert((s.cache_id, s.store_path_hash.clone())) {
             results[item.ordinal].already_existed = true;
+            updated_results.push(json!({"session_id": s.id, "result": results[item.ordinal]}));
         }
     }
-    // Completed replays need the immutable receipts, not their staging bytes.
-    // Retire those exact keys with publication, never after a failed commit.
-    // An abort or cancellation since the reload above must win: only sessions
-    // still finalizing complete, and a partial group publishes nothing.
-    let completed: i64 = sqlx::query_scalar(
-        "WITH completed AS (UPDATE upload_sessions u SET status='completed',publication_result=i.result \
-         FROM jsonb_to_recordset($1) AS i(session_id text,result jsonb) WHERE u.id=i.session_id \
-         AND u.status='finalizing' RETURNING u.id,u.push_job_id), \
-         staging_cleanup AS (INSERT INTO object_cleanup(is_private,key) \
-         SELECT TRUE,p.storage_key FROM upload_parts p JOIN completed u ON u.id=p.session_id \
-         WHERE starts_with(p.storage_key,'staging/'||u.id||'/') ON CONFLICT DO NOTHING), \
-         unblocked AS (UPDATE push_job_members m SET blocked_generation=NULL,publication_error=NULL FROM completed u \
-         WHERE m.job_id=u.push_job_id AND m.session_id=u.id AND m.blocked_generation IS NOT NULL) \
-         SELECT count(*) FROM completed",
-    )
-    .bind(json!(
-        incoming
-            .iter()
-            .map(|i| json!({"session_id":i.session.id,"result":results[i.ordinal]}))
-            .collect::<Vec<_>>()
-    ))
-    .fetch_one(&mut *tx)
-    .await?;
-    if completed != incoming.len() as i64 {
-        return Err(error(
-            503,
-            "Publication attempt expired or cancelled; retry",
-        ));
+    if !updated_results.is_empty() {
+        sqlx::query(
+            "UPDATE upload_sessions u SET publication_result=i.result \
+             FROM jsonb_to_recordset($1) AS i(session_id text,result jsonb) WHERE u.id=i.session_id",
+        )
+        .bind(json!(updated_results))
+        .execute(&mut *tx)
+        .await?;
     }
     if let Some(claim) = claim {
         crate::push_job_worker::complete(&mut tx, claim).await?;
     }
-    Ok(results)
+    // Re-verify token liveness right before commit so a revocation that committed
+    // while `published_paths` / `upload_sessions` were written rolls this batch back.
+    if let Some(jti) = token_jti {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE jti=$1 AND revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at>NOW()))",
+        )
+        .bind(jti)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !live {
+            return Err(error(401, "Token revoked or expired"));
+        }
+    }
+    Ok((results, incoming.iter().map(|i| json!({"cache_id": i.session.cache_id, "store_path_hash": i.session.store_path_hash, "is_public": i.session.is_public})).collect::<Vec<_>>()))
     }.await;
     match result {
-        Ok(results) => {
+        Ok((results, published_check)) => {
+            let token_jti = match identity {
+                Identity::ApiToken(token) => Some(token.id.as_str()),
+                _ => None,
+            };
             tx.commit().await?;
+            // Post-commit Dekker retract check: if a concurrent visibility toggle
+            // flipped `caches.is_public` across our commit boundary, retract any
+            // newly inserted path pointing at the wrong bucket.
+            if !published_check.is_empty() {
+                let flipped: i64 = sqlx::query_scalar(
+                    "WITH flipped AS ( \
+                         SELECT i.cache_id, i.store_path_hash \
+                         FROM jsonb_to_recordset($1) AS i(cache_id integer, store_path_hash text, is_public boolean) \
+                         JOIN caches c ON c.id=i.cache_id \
+                         WHERE c.is_public IS DISTINCT FROM i.is_public \
+                     ), retracted AS ( \
+                         DELETE FROM published_paths p USING flipped f \
+                         WHERE p.cache_id=f.cache_id AND p.store_path_hash=f.store_path_hash \
+                     ) \
+                     SELECT count(*)::bigint FROM flipped",
+                )
+                .bind(json!(&published_check))
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or(0);
+                if flipped > 0 {
+                    return Err(error(503, "Cache policy changed; retry"));
+                }
+                if let Some(jti) = token_jti {
+                    let revoked_before_publish: i64 = sqlx::query_scalar(
+                        "WITH late AS ( \
+                             SELECT p.id \
+                             FROM published_paths p \
+                             JOIN jsonb_to_recordset($1) AS i(cache_id integer, store_path_hash text) \
+                                 ON p.cache_id=i.cache_id AND p.store_path_hash=i.store_path_hash \
+                             JOIN api_tokens t ON t.jti=$2 \
+                             WHERE t.revoked_at IS NOT NULL AND p.created_at >= t.revoked_at \
+                         ), retracted AS ( \
+                             DELETE FROM published_paths WHERE id IN (SELECT id FROM late) \
+                         ) \
+                         SELECT count(*)::bigint FROM late",
+                    )
+                    .bind(json!(&published_check))
+                    .bind(jti)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or(0);
+                    if revoked_before_publish > 0 {
+                        return Err(error(401, "Token revoked or expired"));
+                    }
+                }
+            }
             // Publication never checks quota or updates `caches` totals inline.
             // Eviction and single-flight totals compaction follow the commit.
             state.evictions.request(org);
@@ -2407,7 +2498,7 @@ async fn prepare(
                                 Ok(Box::new(tokio_util::io::SyncIoBridge::new(reader))
                                     as Box<dyn Read + Send>)
                             };
-                            let (send, receive) = tokio::sync::mpsc::channel(2);
+                            let (send, receive) = tokio::sync::mpsc::channel(16);
                             let (complete, completed) = tokio::sync::oneshot::channel();
                             let bytes = stream::unfold(receive, |mut receive| async {
                                 receive
@@ -2423,7 +2514,7 @@ async fn prepare(
                             }));
                             let (verified, written) = tokio::join!(
                                 verify(&owned, &ready.session, reader, Some((send, complete))),
-                                owned.storage.write_body(
+                                owned.storage.write_body_unhashed(
                                     !ready.session.is_public,
                                     &ready.key,
                                     Body::from_stream(bytes),
@@ -2518,7 +2609,7 @@ async fn finish_preparation(
     let result = with_preparation_lease(state, &ready, async {
         state
             .storage
-            .write_body(
+            .write_body_unhashed(
                 !ready.session.is_public,
                 &ready.key,
                 Body::from(bytes.clone()),
@@ -2917,24 +3008,142 @@ async fn inline_batch(
     {
         return Err(error(400, "Frame size mismatch"));
     }
-    // Validate the entire envelope and every checksum before any durable work.
-    let mut offset = 4 + manifest_size;
-    for input in &body.uploads {
-        let bytes = &frame[offset..offset + input.file_size as usize];
-        if hex::encode(Sha256::digest(bytes)) != input.file_hash {
-            return Err(error(400, "File hash mismatch"));
+    // Validate the entire envelope and every checksum off the async runtime before any durable work.
+    let checks: Vec<(usize, usize, String)> = {
+        let mut offset = 4 + manifest_size;
+        body.uploads
+            .iter()
+            .map(|input| {
+                let start = offset;
+                let end = offset + input.file_size as usize;
+                offset = end;
+                (start, end, input.file_hash.clone())
+            })
+            .collect()
+    };
+    let frame_check = frame.clone();
+    tokio::task::spawn_blocking(move || {
+        for (start, end, expected) in checks {
+            if hex::encode(Sha256::digest(&frame_check[start..end])) != expected {
+                return Err(error(400, "File hash mismatch"));
+            }
         }
-        offset += input.file_size as usize;
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|_| error(500, "Verification failed"))??;
     let ids: Vec<_> = body.uploads.iter().map(|u| u.session_id.clone()).collect();
     let mut results = vec![None; body.uploads.len()];
     let mut ready = Vec::with_capacity(body.uploads.len());
     let mut sealed = Vec::with_capacity(body.uploads.len());
-    offset = 4 + manifest_size;
-    // As with streamed batches, seal one at a time.
+    let mut entries = Vec::with_capacity(body.uploads.len());
+    let mut offset = 4 + manifest_size;
     for (index, input) in body.uploads.into_iter().enumerate() {
         let bytes = frame.slice(offset..offset + input.file_size as usize);
         offset += input.file_size as usize;
+        entries.push((index, input, bytes));
+    }
+    // Batch all fresh streaming inline seals into one transaction; fall back
+    // to per-session `seal_inline` only for retries/non-streaming edge cases.
+    let mut fallback = Vec::new();
+    let mut tx = crate::db::begin(state).await?;
+    let authority = token_authority(state, &mut tx, identity).await?;
+    let mut loaded: HashMap<_, _> = load_session_rows(&mut *tx, &ids, identity)
+        .await?
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    let mut batch_items = Vec::with_capacity(entries.len());
+    for (index, input, bytes) in entries {
+        let Some(s) = loaded.remove(&input.session_id) else {
+            results[index] = result_value(&input.session_id, Err(error(404, "Not found")));
+            continue;
+        };
+        if let Err(e) = authorize_session(identity, &s.org_id, s.cache_id, &s.name, s.job_authorized) {
+            results[index] = result_value(&input.session_id, Err(e));
+            continue;
+        }
+        if let Err(e) = options.validate(&s) {
+            results[index] = result_value(&input.session_id, Err(e));
+            continue;
+        }
+        if !s.is_valid_inline()
+            || s.nar_size > INLINE
+            || signed(input.file_size) > INLINE
+            || s.part_size != Some(INLINE as i32)
+        {
+            results[index] = result_value(&input.session_id, Err(error(409, "Not an inline upload")));
+            continue;
+        }
+        if s.status != UploadStatus::Streaming || s.push_job_id.is_some() {
+            fallback.push((index, input, bytes));
+            continue;
+        }
+        if let Some(current) = authority.as_ref()
+            && decide(
+                current,
+                Action::Use(Permission::PUSH),
+                &Resource::cache(&s.org_id, s.cache_id, &s.name),
+            )
+            .is_err()
+        {
+            results[index] = result_value(&input.session_id, Err(error(403, "Forbidden")));
+            continue;
+        }
+        batch_items.push((index, input, bytes, s));
+    }
+    if !batch_items.is_empty() {
+        let b_ids: Vec<_> = batch_items.iter().map(|(_, i, _, _)| i.session_id.clone()).collect();
+        let b_sizes: Vec<_> = batch_items.iter().map(|(_, i, _, _)| signed(i.file_size)).collect();
+        let b_hashes: Vec<_> = batch_items.iter().map(|(_, i, _, _)| i.file_hash.clone()).collect();
+        sqlx::query(
+            "INSERT INTO upload_parts(session_id,part_number,size,etag) \
+             SELECT id,1,size,hash FROM UNNEST($1::text[],$2::bigint[],$3::text[]) AS t(id,size,hash) \
+             ON CONFLICT (session_id,part_number) DO UPDATE SET size=EXCLUDED.size,etag=EXCLUDED.etag",
+        )
+        .bind(&b_ids)
+        .bind(&b_sizes)
+        .bind(&b_hashes)
+        .execute(&mut *tx)
+        .await
+        .map_err(fk_not_found)?;
+        let transitioned: HashSet<String> = sqlx::query_scalar(
+            "UPDATE upload_sessions u SET status='finalizing',file_hash=t.hash,file_size=t.size \
+             FROM UNNEST($1::text[],$2::text[],$3::bigint[]) AS t(id,hash,size) \
+             WHERE u.id=t.id AND u.status='streaming' RETURNING u.id",
+        )
+        .bind(&b_ids)
+        .bind(&b_hashes)
+        .bind(&b_sizes)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        tx.commit().await?;
+        for (index, input, bytes, mut s) in batch_items {
+            if transitioned.contains(&s.id) {
+                s.file_size = signed(input.file_size);
+                s.file_hash = Some(input.file_hash);
+                s.status = UploadStatus::Finalizing;
+                sealed.push((
+                    index,
+                    input.session_id,
+                    Prepared {
+                        session: s,
+                        source: PreparedSource::Inline(bytes),
+                        key: String::new(),
+                        operation: String::new(),
+                        finalization_claim: None,
+                    },
+                ));
+            } else {
+                results[index] = result_value(&input.session_id, Err(error(409, "Conflict")));
+            }
+        }
+    } else {
+        tx.rollback().await?;
+    }
+    for (index, input, bytes) in fallback {
         match seal_inline(state, identity, &input, bytes, &options).await {
             Ok(prepared) => sealed.push((index, input.session_id, prepared)),
             Err(e) => results[index] = result_value(&input.session_id, Err(e)),

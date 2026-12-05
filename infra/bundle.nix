@@ -21,7 +21,7 @@ let
   nginxStart = pkgs.writeShellScript "snowstead-nginx" ''
     set -eu
     ${pkgs.coreutils}/bin/cat > "$RUNTIME_DIRECTORY/nginx.conf" <<EOF
-    worker_processes 1;
+    worker_processes auto;
     pid $RUNTIME_DIRECTORY/nginx.pid;
     error_log stderr warn;
     events { worker_connections 1024; }
@@ -38,12 +38,12 @@ let
       client_max_body_size 0;
       client_body_timeout 300s;
       send_timeout 300s;
-      keepalive_timeout 10s;
-      keepalive_requests 100;
+      keepalive_timeout 60s;
+      keepalive_requests 10000;
       ssl_protocols TLSv1.2 TLSv1.3;
       upstream snowstead {
         server 127.0.0.1:8080;
-        keepalive 4;
+        keepalive 64;
       }
       server {
         listen 443 ssl default_server;

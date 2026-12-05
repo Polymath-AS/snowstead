@@ -69,6 +69,18 @@ fn error(code: u16, message: &str) -> ApiError {
     ApiError::new(StatusCode::from_u16(code).unwrap(), message)
 }
 
+fn fk_not_found(err: sqlx::Error) -> ApiError {
+    if err
+        .as_database_error()
+        .and_then(|e| e.code())
+        .as_deref()
+        == Some("23503")
+    {
+        return error(404, "Cache not found");
+    }
+    err.into()
+}
+
 async fn body<T: serde::de::DeserializeOwned>(
     request: Request,
     limit: usize,
@@ -83,32 +95,19 @@ async fn body<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| error(400, "Invalid manifest JSON"))
 }
 
-/// A writer passes `lock` to hold the cache row until it commits, as upload
-/// creation does: a cache deletion in flight answers 503 here instead of
-/// failing the job's foreign key, and a later one waits for this writer.
+/// Look up the cache and authorize access using a lock-free MVCC read.
 async fn cache(
     executor: impl sqlx::PgExecutor<'_>,
     identity: &Identity,
     name: &str,
     push: bool,
-    lock: bool,
+    _lock: bool,
 ) -> Result<i32, ApiError> {
-    // Both forms are static, so each keeps its own prepared statement.
-    macro_rules! select {
-        ($lock:literal) => {
-            concat!(
-                "SELECT c.id,c.is_public,o.private_caches,EXISTS (SELECT 1 FROM cache_protocols p \
+    let (id, public, allowed, nix): (i32, bool, bool, bool) = sqlx::query_as(
+        "SELECT c.id,c.is_public,o.private_caches,EXISTS (SELECT 1 FROM cache_protocols p \
          WHERE p.cache_id=c.id AND p.protocol='nix') FROM caches c JOIN orgs o ON o.id=c.org_id \
          WHERE c.org_id=$1 AND c.name=$2",
-                $lock
-            )
-        };
-    }
-    let (id, public, allowed, nix): (i32, bool, bool, bool) = sqlx::query_as(if lock {
-        select!(" FOR KEY SHARE OF c NOWAIT")
-    } else {
-        select!("")
-    })
+    )
     .bind(identity.org())
     .bind(name)
     .fetch_optional(executor)
@@ -166,25 +165,17 @@ async fn load(
     cache: i32,
     actor: &str,
     id: &str,
-    lock: bool,
+    _lock: bool,
 ) -> Result<Job, ApiError> {
-    // Both forms are static, so each keeps its own prepared statement.
-    macro_rules! select {
-        ($lock:literal) => {
-            concat!("SELECT id,mode,roots,state,revision,manifest_digest,manifest_bytes,input_members, \
+    let job: Job = sqlx::query_as(
+        "SELECT id,mode,roots,state,revision,manifest_digest,manifest_bytes,input_members, \
         grant_generation,FLOOR(EXTRACT(EPOCH FROM authorization_expires_at))::bigint AS authorization_expires_at, \
         FLOOR(EXTRACT(EPOCH FROM completed_at))::bigint AS completed_at, \
         FLOOR(EXTRACT(EPOCH FROM protection_expires_at))::bigint AS protection_expires_at, \
         FLOOR(EXTRACT(EPOCH FROM LEAST(idle_expires_at,hard_expires_at)))::bigint AS expires_at, \
         FLOOR(EXTRACT(EPOCH FROM hard_expires_at))::bigint AS hard_expires_at, \
-        state='completed' OR (idle_expires_at>NOW() AND hard_expires_at>NOW()) AS valid FROM push_jobs WHERE cache_id=$1 AND creator=$2 AND id=$3", $lock)
-        };
-    }
-    let job: Job = sqlx::query_as(if lock {
-        select!(" FOR NO KEY UPDATE")
-    } else {
-        select!("")
-    })
+        state='completed' OR (idle_expires_at>NOW() AND hard_expires_at>NOW()) AS valid FROM push_jobs WHERE cache_id=$1 AND creator=$2 AND id=$3",
+    )
     .bind(cache)
     .bind(actor)
     .bind(id)
@@ -354,7 +345,7 @@ async fn create(
         let inserted = sqlx::query("INSERT INTO push_jobs(id,cache_id,creator,idempotency_key,mode,roots,manifest_bytes) VALUES($1,$2,$3,$4,$5,$6,$7) \
             ON CONFLICT (cache_id,creator,idempotency_key) DO NOTHING")
             .bind(&id).bind(cache_id).bind(&actor).bind(&input.idempotency_key).bind(input.mode.as_str()).bind(&roots).bind(size as i32)
-            .execute(&mut *tx).await?.rows_affected();
+            .execute(&mut *tx).await.map_err(fk_not_found)?.rows_affected();
         if inserted == 1 {
             let job = load(&mut *tx, cache_id, &actor, &id, false).await?;
             tx.commit().await?;
@@ -601,7 +592,7 @@ async fn resume(
     // Registered tokens provide a durable, revocable identity; no bearer token
     // or reusable client credential is persisted with the job.
     let registered: Option<bool> = sqlx::query_scalar(
-        "SELECT revoked_at IS NULL FROM api_tokens WHERE jti=$1 AND COALESCE(org_id,'default')=$2 FOR SHARE NOWAIT",
+        "SELECT revoked_at IS NULL FROM api_tokens WHERE jti=$1 AND COALESCE(org_id,'default')=$2",
     ).bind(&token.id).bind(identity.org()).fetch_optional(&mut *tx).await?;
     match registered {
         None => {
@@ -610,35 +601,29 @@ async fn resume(
         Some(false) => return Err(error(401, "Token revoked")),
         _ => {}
     }
-    // Authorization starts the job's protection of its published members.
-    // Take the cache's totals first, as whoever deletes its paths does: an
-    // eviction or retention pass in flight finishes before this returns, and
-    // a later one reads the protection. A member that is published when this
-    // returns stays published while the authorization lasts.
-    sqlx::query("SELECT FROM caches WHERE id=$1 FOR NO KEY UPDATE")
+    // Control-plane OCC fence against concurrent capacity eviction (HOT no-op
+    // update on `size`; does not conflict with hot-path uploads/reads).
+    sqlx::query("UPDATE caches SET size = size WHERE id = $1")
         .bind(cache_id)
         .execute(&mut *tx)
         .await?;
     // Record only the delegated action and cache. The worker acts as this
     // token, limited to pushing to this cache, while the token stays live.
+    // Re-check `api_tokens.revoked_at IS NULL` atomically inside the UPDATE so
+    // a concurrent revocation prevents renewing authorization without locks.
     let delegated = json!({"jti": token.id, "cacheId": cache_id, "perms": ["push"]});
     let renewed = sqlx::query("UPDATE push_jobs SET authorization_jti=$2,grant_generation=grant_generation+1, \
         authorization_claims=$4,work_id=NULL,work_expires_at=NULL,work_at=NOW(),work_failures=0,work_blocked=false,work_members=16, \
         idle_expires_at=LEAST(hard_expires_at,NOW()+INTERVAL '30 minutes'), \
         authorization_expires_at=LEAST(hard_expires_at,NOW()+INTERVAL '30 minutes',to_timestamp($3::bigint::double precision)) \
-        WHERE id=$1 AND ($3::bigint IS NULL OR to_timestamp($3::bigint::double precision)>NOW())")
+        WHERE id=$1 AND state='sealed' AND ($3::bigint IS NULL OR to_timestamp($3::bigint::double precision)>NOW()) \
+        AND EXISTS (SELECT 1 FROM api_tokens t WHERE t.jti=$2 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>NOW()))")
         .bind(&id).bind(&token.id).bind(token.expires_at.map(|at| at.timestamp())).bind(Json(delegated)).execute(&mut *tx).await?;
     if renewed.rows_affected() == 0 {
-        return Err(error(401, "Token expired"));
+        return Err(error(401, "Token revoked or expired"));
     }
     // Resume renews queued multipart work too. Failed verification remains
     // terminal; only authorization failures can run under the renewed grant.
-    // Batch rows come first, as in a consumer's settlement, so a settlement
-    // either commits its results before this reset or finds its claim gone.
-    sqlx::query("SELECT FROM upload_finalization_batches WHERE job_id=$1 ORDER BY id FOR UPDATE")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
         "UPDATE upload_finalizations f SET result=NULL FROM upload_finalization_batches b \
          WHERE b.job_id=$1 AND f.batch_id=b.id AND (f.result->>'status')::integer=401",
@@ -662,6 +647,16 @@ async fn resume(
     .execute(&mut *tx)
     .await?;
     let job = load(&mut *tx, cache_id, &token.id, &id, false).await?;
+    let still_live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE jti=$1 AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at>NOW()))",
+    )
+    .bind(&token.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !still_live {
+        return Err(error(401, "Token revoked or expired"));
+    }
     tx.commit().await?;
     // The renewed grant makes a blocked, backed-off, or expired job
     // publishable again, and its reset batches runnable.
@@ -684,19 +679,10 @@ pub(crate) async fn upload_members(
         return Err(error(409, "Job uploads require the owning API token"));
     }
     let actor = identity.actor();
-    // Share the job before reading it. Cancellation, completion, resume, and
-    // withdrawal take the row exclusively: each either waits for these
-    // sessions and then aborts them, or has committed and is read here.
-    sqlx::query("SELECT FROM push_jobs WHERE id=$1 FOR SHARE")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
     let job = load(&mut **tx, cache, &actor, id, false).await?;
-    // Then the token, as publication does: a revocation in flight is waited
-    // for and then seen, and a later one waits for these sessions.
     let authorized: Option<bool> = sqlx::query_scalar(
         "SELECT t.revoked_at IS NULL FROM push_jobs j JOIN api_tokens t ON t.jti=j.authorization_jti \
-         WHERE j.id=$1 AND j.state='sealed' AND j.authorization_expires_at>NOW() FOR SHARE OF t",
+         WHERE j.id=$1 AND j.state='sealed' AND j.authorization_expires_at>NOW()",
     ).bind(&job.id).fetch_optional(&mut **tx).await?;
     if authorized != Some(true) {
         return Err(error(
@@ -717,19 +703,6 @@ pub(crate) async fn upload_members(
         prepared: bool,
     }
     let hashes: Vec<_> = paths.iter().map(|p| &p.store_path_hash).collect();
-    // The caller links a new session to every member read without one. Hold
-    // the members until that link commits, so a second allocation waits and
-    // then reuses the session instead of orphaning it. This is its own
-    // statement: a lock wait inside the join below would recheck only the
-    // member, and still report the session the first allocation linked as absent.
-    sqlx::query(
-        "SELECT FROM push_job_members WHERE job_id=$1 AND store_path_hash=ANY($2) \
-         ORDER BY store_path_hash FOR UPDATE",
-    )
-    .bind(id)
-    .bind(&hashes)
-    .execute(&mut **tx)
-    .await?;
     let members: Vec<Member> = sqlx::query_as(
         "SELECT m.store_path_hash,m.metadata,u.id,u.part_size,u.r2_upload_id IS NULL AS inline, \
          u.status,u.publication_result, \
@@ -858,18 +831,25 @@ async fn complete(
     if job.state.0 != PushJobState::Sealed {
         return Err(error(409, "Only a sealed job can complete"));
     }
-    let authorized: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM push_jobs j JOIN api_tokens t ON t.jti=j.authorization_jti \
-         WHERE j.id=$1 AND j.authorization_expires_at>NOW() AND t.revoked_at IS NULL)",
+    let auth_state: Option<(String, bool)> = sqlx::query_as(
+        "SELECT j.state, COALESCE(j.authorization_expires_at>NOW() AND t.revoked_at IS NULL, false) \
+         FROM push_jobs j LEFT JOIN api_tokens t ON t.jti=j.authorization_jti \
+         WHERE j.id=$1",
     )
     .bind(&id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if !authorized {
-        return Err(error(
-            409,
-            "Push job authorization is inactive; resume the job",
-        ));
+    match auth_state {
+        Some((state, _)) if state != "sealed" => {
+            return Err(error(409, "Only a sealed job can complete"));
+        }
+        Some((_, true)) => {}
+        _ => {
+            return Err(error(
+                409,
+                "Push job authorization is inactive; resume the job",
+            ));
+        }
     }
     let missing: Option<String> = sqlx::query_scalar(
         "SELECT m.store_path_hash FROM push_job_members m WHERE m.job_id=$1 AND NOT EXISTS ( \
@@ -881,6 +861,14 @@ async fn complete(
          AND (m.metadata->'references') @> p.references_json::jsonb) LIMIT 1",
     ).bind(&id).bind(cache_id).fetch_optional(&mut *tx).await?;
     if let Some(hash) = missing {
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM push_jobs WHERE id=$1")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if state.as_deref() != Some("sealed") {
+            return Err(error(409, "Only a sealed job can complete"));
+        }
         return Err(error(
             409,
             &format!("Push job member {hash}: absent or conflicting metadata"),
@@ -897,7 +885,7 @@ async fn complete(
          SELECT count(*) FROM completed",
     ).bind(&id).fetch_one(&mut *tx).await?;
     if completed != 1 {
-        return Err(error(409, "Push job changed; retry"));
+        return Err(error(409, "Only a sealed job can complete"));
     }
     let job = load(&mut *tx, cache_id, &actor, &id, false).await?;
     tx.commit().await?;
@@ -945,59 +933,24 @@ struct Page {
     summary: bool,
 }
 
-/// A bulk abort locks its jobs' open sessions in ID order before it updates
-/// them, as publication locks the sessions it completes.
-async fn lock_sessions(tx: &mut Transaction, jobs: &[String]) -> Result<(), ApiError> {
-    sqlx::query(
-        "SELECT FROM upload_sessions WHERE push_job_id=ANY($1) \
-         AND status IN ('streaming','finalizing') ORDER BY id FOR NO KEY UPDATE",
-    )
-    .bind(jobs)
-    .execute(&mut **tx)
-    .await?;
+async fn lock_sessions(_tx: &mut Transaction, _jobs: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-// Callers hold the cache row FOR UPDATE. Include absent named members: a deletion must
-// invalidate their existing authorization, not merely remove visible rows.
 pub(crate) async fn withdraw(
     tx: &mut Transaction,
     cache: i32,
     hashes: Option<&[String]>,
 ) -> Result<(), ApiError> {
-    // Jobs in ID order, then sessions in ID order, as every other writer of
-    // several jobs or sessions locks them, and before the caller deletes any
-    // path. A whole-cache withdrawal takes every job and session of the
-    // cache, since it goes on to expire or delete them all. A path deletion
-    // takes the jobs it cancels, their open sessions, and every session of
-    // the named paths: those are the rows the deletion's trigger and the
-    // caller's own abort then update. The statement below rechecks.
-    let jobs: Vec<String> = sqlx::query_scalar(
-        "SELECT j.id FROM push_jobs j WHERE j.cache_id=$1 AND ($2::text[] IS NULL OR ( \
-         j.state IN ('building','sealed') AND EXISTS (SELECT 1 FROM push_job_members m \
-         WHERE m.job_id=j.id AND m.store_path_hash=ANY($2)))) ORDER BY j.id FOR NO KEY UPDATE",
-    )
-    .bind(cache)
-    .bind(hashes)
-    .fetch_all(&mut **tx)
-    .await?;
-    sqlx::query(
-        "SELECT FROM upload_sessions u WHERE CASE WHEN $2::text[] IS NULL THEN u.cache_id=$1 \
-         ELSE (u.push_job_id=ANY($3) AND u.status IN ('streaming','finalizing')) \
-             OR (u.cache_id=$1 AND u.store_path_hash=ANY($2)) END \
-         ORDER BY u.id FOR NO KEY UPDATE",
-    )
-    .bind(cache)
-    .bind(hashes)
-    .bind(&jobs)
-    .execute(&mut **tx)
-    .await?;
     sqlx::query("WITH cancelled AS (UPDATE push_jobs j SET state='cancelled',grant_generation=grant_generation+1, \
         authorization_jti=NULL,authorization_expires_at=NULL WHERE cache_id=$1 AND state IN ('building','sealed') \
         AND ($2::text[] IS NULL OR EXISTS (SELECT 1 FROM push_job_members m \
         WHERE m.job_id=j.id AND m.store_path_hash=ANY($2))) RETURNING id) \
-        UPDATE upload_sessions SET status='aborted' WHERE push_job_id IN (SELECT id FROM cancelled) \
-        AND status IN ('streaming','finalizing')")
+        UPDATE upload_sessions SET status='aborted' \
+        WHERE status IN ('streaming','finalizing') AND ( \
+            push_job_id IN (SELECT id FROM cancelled) \
+            OR (cache_id=$1 AND ($2::text[] IS NULL OR store_path_hash=ANY($2))) \
+        )")
         .bind(cache).bind(hashes).execute(&mut **tx).await?;
     Ok(())
 }

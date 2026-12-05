@@ -1,89 +1,21 @@
-//! Write transactions and the locks they take.
+//! Write transactions and connection management.
 //!
-//! No lock spans an organization. Each writer locks the rows its decision
-//! depends on, every lock wait is bounded by `lock_timeout`, and the pool is
-//! the only backpressure: a caller that cannot get a connection within the
-//! pool's acquire timeout is answered 503 with Retry-After.
+//! Write paths are lock-free: they rely on MVCC reads, optimistic concurrency
+//! control (conditional UPDATEs and version/state CAS), unique constraints, and
+//! explicit lease tables rather than PostgreSQL row or advisory locks. Every
+//! implicit lock wait (foreign key, unique index, or concurrent update on the
+//! same row) is bounded by `lock_timeout`, and the pool is the only
+//! backpressure: a caller that cannot get a connection within the pool's
+//! acquire timeout is answered 503 with Retry-After.
 //!
 //! Org-level limits are soft. Active sessions, staged bytes, compiler staging,
 //! push job budgets, and retained capacity are read without a lock, so a few
 //! concurrent requests can overshoot them; the evictor restores capacity.
-//!
-//! # Lock order
-//!
-//! A lock that can wait is taken in this order. Any lock may be taken out of
-//! order if it cannot wait (a try-lock, NOWAIT, or SKIP LOCKED): it fails or
-//! skips instead, so it cannot close a cycle. Those are the advisory locks
-//! (`org-slugs`, `evict:<org>`, and `upload:<session>` in sorted order), the
-//! policy locks of uploads, publications, job writers, and compiler transfers
-//! (`caches` FOR KEY SHARE NOWAIT, then `orgs` FOR SHARE NOWAIT), and the
-//! evictor's victims (SKIP LOCKED).
-//!
-//! 1. `push_jobs` rows, by ID. Job writers, worker publication, withdrawal,
-//!    and token revocation take FOR NO KEY UPDATE; session creation and a
-//!    client's own publication of a job's sessions take FOR SHARE.
-//! 2. Policy rows, exclusively: the `orgs` row by a writer of its limits or
-//!    slug, a `caches` row FOR UPDATE by whoever changes its policy columns,
-//!    deletes it, or mutates it through management. Everything that depends
-//!    on a cache's policy holds its row FOR KEY SHARE, and on an
-//!    organization's policy its row FOR SHARE, until it commits. The evictor
-//!    is such a dependent of the storage limit, and is the one that waits
-//!    for the `orgs` row: it holds nothing but its lease when it does.
-//! 3. `api_tokens` rows: FOR SHARE by whoever acts on a token's authority,
-//!    exclusively by revocation.
-//! 4. `upload_finalization_batches` rows, by ID.
-//! 5. Cache totals & deletion fences: `caches` rows FOR NO KEY UPDATE, by ID,
-//!    taken by eviction, retention, job authorization, and the background
-//!    `nix_cache_usage_deltas` compactor. Nix publication itself appends to
-//!    `nix_cache_usage_deltas` and only holds `caches` FOR KEY SHARE NOWAIT, so
-//!    concurrent publications into the same cache never serialize on `caches`.
-//!    The evictor takes every cache of its organization, so the usage it then
-//!    reads cannot shrink under it. FOR NO KEY UPDATE does not conflict with
-//!    FOR KEY SHARE, so policy holders and publishers never wait on it, while a
-//!    policy writer's FOR UPDATE excludes both.
-//! 6. `upload_sessions` rows, by ID, then their parts, receipts, candidates,
-//!    and job members.
-//! 7. `blob_objects` by file hash, then `published_paths`, then compiler
-//!    entries.
-//!
-//! Departures, each safe for the reason given:
-//!
-//! - A management mutation holds its cache FOR UPDATE (step 2) before the
-//!   jobs it cancels (step 1). Nothing that holds a job row waits for a
-//!   cache's policy: publication, session creation, and job writers take it
-//!   with NOWAIT, and whoever already holds it keeps the mutation waiting at
-//!   its first lock, where it holds nothing.
-//! - A request for one session (reserve, seal, abort, candidate allocation)
-//!   locks the session row (step 6) before it shares a token and a batch
-//!   (steps 3 and 4), and a seal that retries a refused finalization then
-//!   updates its batch. Nothing that holds a token or a batch, shared or
-//!   exclusive, then waits for a session row another request can hold: the
-//!   publisher of that session holds its `upload:<session>` lock, which the
-//!   request would have failed on first.
-//! - Deleting a path fires `invalidate_deleted_publications`, which updates
-//!   the path's unfinished sessions (step 6 after step 7). Path deletion,
-//!   cache withdrawal, and the evictor lock exactly those sessions first, in
-//!   ID order, so for them the trigger finds its rows already held.
-//!   Retention does not, and neither does the cascade of a cache deletion
-//!   over jobs and sessions, which finds every row already locked by the
-//!   withdrawal that precedes it.
-//! - Expiry of a finalization batch locks its sessions and then deletes the
-//!   batch. The batch it deletes expired a day ago and has no unfinished
-//!   session, so nothing holds it shared.
-//!
-//! What remains waits at most `lock_timeout` and then answers 503:
-//!
-//! - Retention deletes paths without locking their sessions first, so its
-//!   trigger and a bulk abort of two of the same sessions can meet in
-//!   opposite orders.
-//! - Revocation locks the jobs a token authorizes, then the token, then
-//!   updates those jobs again. A job resumed between the first two steps is
-//!   locked after the token, against the order of a publisher of that job.
 use sqlx::{PgConnection, PgPool, Postgres};
 use std::ops::{Deref, DerefMut};
 
 use crate::error::ApiError;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 
 /// Starts a write transaction. `lock_timeout` is how long it waits for any
 /// one lock before PostgreSQL cancels the statement, which callers see as a
@@ -109,11 +41,6 @@ pub(crate) async fn start(
     statement: &'static str,
 ) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
     pool.begin_with(statement).await
-}
-
-fn busy(message: &str) -> ApiError {
-    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message)
-        .header(header::RETRY_AFTER, HeaderValue::from_static("1"))
 }
 
 /// A transaction whose COMMIT or ROLLBACK is always awaited by a tracked
@@ -252,29 +179,6 @@ pub(crate) async fn begin(state: &crate::AppState) -> Result<Transaction, ApiErr
         })?
 }
 
-/// Try a transaction-scoped advisory lock: one upload session, the slug
-/// namespace, or a worker lease. Never queue a connection behind its holder.
-pub(crate) async fn advisory_lock(
-    tx: &mut impl DerefMut<Target = PgConnection>,
-    key: &str,
-) -> Result<(), ApiError> {
-    if !try_advisory_lock(tx, key).await? {
-        return Err(busy("Concurrent write; retry"));
-    }
-    Ok(())
-}
-
-/// As `advisory_lock`, for a caller that does something else when it is held.
-pub(crate) async fn try_advisory_lock(
-    tx: &mut impl DerefMut<Target = PgConnection>,
-    key: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(key)
-        .fetch_one(&mut **tx)
-        .await
-}
-
 /// Stands in for a writer that commits between a handler's read and its
 /// write, at an exact point no real race reaches on demand: `body` runs
 /// inside the handler's own transaction, right after it writes `table`.
@@ -384,6 +288,7 @@ pub(crate) async fn settle(pool: &PgPool) {
 mod tests {
     use super::*;
     use crate::{AppState, config::Config, storage::Storage};
+    use axum::http::header;
     use object_store::memory::InMemory;
     use sqlx::{PgPool, postgres::PgSslMode};
     use std::sync::Arc;

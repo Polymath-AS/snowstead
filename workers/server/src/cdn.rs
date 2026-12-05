@@ -1,6 +1,10 @@
 //! Public CDN invalidation. Jobs live in the private bucket, never SQL.
 use std::{
     collections::HashSet,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,11 +12,7 @@ use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{
-    io::AsyncReadExt,
-    sync::{Mutex, Semaphore},
-    time::Instant,
-};
+use tokio::{io::AsyncReadExt, time::Instant};
 
 use crate::{AppState, cache, config::Config, error::ApiError};
 
@@ -25,9 +25,63 @@ const INTERVAL: Duration = Duration::from_millis(125);
 const SWEEP_PAGE: usize = 100;
 const SWEEP_PAGES: usize = 10;
 const SWEEP_PROVIDER_FAILURES: usize = 3;
-static DISPATCH: Semaphore = Semaphore::const_new(4);
-static SWEEP: Mutex<()> = Mutex::const_new(());
-static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::const_new(None);
+const DISPATCH_LIMIT: usize = 4;
+static DISPATCH_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static SWEEPING: AtomicBool = AtomicBool::new(false);
+static PACE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static NEXT_ALLOWED_MS: AtomicU64 = AtomicU64::new(0);
+
+struct DispatchGuard;
+
+impl DispatchGuard {
+    fn try_acquire() -> Option<Self> {
+        DISPATCH_ACTIVE
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < DISPATCH_LIMIT).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        DISPATCH_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SweepGuard;
+
+impl SweepGuard {
+    fn try_acquire() -> Option<Self> {
+        SWEEPING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        SWEEPING.store(false, Ordering::Release);
+    }
+}
+
+/// Lock-free request pacing: atomically reserves the next 125ms slot and sleeps
+/// outside any lock.
+async fn pace_request() {
+    let epoch = *PACE_EPOCH.get_or_init(Instant::now);
+    let interval_ms = INTERVAL.as_millis() as u64;
+    let now_ms = Instant::now().saturating_duration_since(epoch).as_millis() as u64;
+    let mut slot_ms = 0u64;
+    let _ = NEXT_ALLOWED_MS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+        slot_ms = next.max(now_ms);
+        Some(slot_ms.saturating_add(interval_ms))
+    });
+    if slot_ms > now_ms {
+        tokio::time::sleep_until(epoch + Duration::from_millis(slot_ms)).await;
+    }
+}
 
 /// Provider-neutral result of one invalidation request. Provider credentials,
 /// response parsing, and endpoints belong to the embedding application.
@@ -274,7 +328,7 @@ async fn schedule(state: &AppState, job: Job) -> Result<(), ApiError> {
     save(state, &key, &job).await?;
     // Saturation leaves durable work for the next sweep instead of creating
     // unbounded tasks waiting for admission.
-    if let Ok(permit) = DISPATCH.try_acquire() {
+    if let Some(permit) = DispatchGuard::try_acquire() {
         let state = state.clone();
         state.tasks.clone().spawn(async move {
             let _permit = permit;
@@ -318,7 +372,7 @@ pub async fn retry(state: &AppState) -> Result<usize, ApiError> {
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 async fn retry_with(state: &AppState, transport: &dyn PurgeTransport) -> Result<usize, ApiError> {
-    let Ok(_guard) = SWEEP.try_lock() else {
+    let Some(_guard) = SweepGuard::try_acquire() else {
         return Ok(0);
     };
     let mut completed = 0;
@@ -529,14 +583,7 @@ async fn execute(
 )]
 async fn request(transport: &dyn PurgeTransport, body: &Value) -> Result<(), Failure> {
     for attempt in 0..3 {
-        {
-            let mut last =
-                crate::profile_future!(LAST_REQUEST.lock(), label = "cdn.request_lock_wait").await;
-            if let Some(last) = *last {
-                tokio::time::sleep_until(last + INTERVAL).await;
-            }
-            *last = Some(Instant::now());
-        }
+        pace_request().await;
         let result =
             tokio::time::timeout(Duration::from_secs(5), transport.send(body.clone())).await;
         let fallback = 1000 * (attempt + 1);
@@ -656,15 +703,26 @@ async fn edge_listener(state: &AppState) -> Option<sqlx::postgres::PgListener> {
     tracing::instrument(target = "snowstead_observability", skip_all, name = "cdn.edge_drain")
 )]
 pub async fn drain_edge(state: &AppState) -> Result<Option<Duration>, ApiError> {
-    let mut tx = state.pool.begin().await?;
+    let claim_id = uuid::Uuid::now_v7().to_string();
     let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, host, cache_name, store_path_hash FROM edge_invalidations \
-         WHERE not_before <= now() ORDER BY not_before, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+        "UPDATE edge_invalidations \
+         SET claim_id = $1, lease_expires_at = now() + INTERVAL '60 seconds' \
+         WHERE id IN ( \
+             SELECT id FROM edge_invalidations \
+             WHERE not_before <= now() \
+                 AND (lease_expires_at IS NULL OR lease_expires_at <= now()) \
+             ORDER BY not_before, id \
+             LIMIT $2 \
+         ) \
+             AND (lease_expires_at IS NULL OR lease_expires_at <= now()) \
+         RETURNING id, host, cache_name, store_path_hash",
     )
+    .bind(&claim_id)
     .bind(EDGE_BATCH)
-    .fetch_all(&mut *tx)
+    .fetch_all(&state.pool)
     .await?;
     if !rows.is_empty() {
+        let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
         // Nothing is edge-cached without a transport, so there is nothing to
         // purge; the rows only need retiring.
         if let Some(transport) = state
@@ -681,25 +739,35 @@ pub async fn drain_edge(state: &AppState) -> Result<Option<Duration>, ApiError> 
                 for chunk in values.chunks(100) {
                     let body =
                         Value::Object([(kind.to_owned(), json!(chunk))].into_iter().collect());
-                    request(transport, &body).await.map_err(|_| {
+                    if request(transport, &body).await.is_err() {
                         EDGE_PURGING.store(false, std::sync::atomic::Ordering::Relaxed);
-                        provider_error()
-                    })?;
+                        let _ = sqlx::query(
+                            "UPDATE edge_invalidations \
+                             SET claim_id = NULL, lease_expires_at = NULL \
+                             WHERE id = ANY($1) AND claim_id = $2",
+                        )
+                        .bind(&ids)
+                        .bind(&claim_id)
+                        .execute(&state.pool)
+                        .await;
+                        return Err(provider_error());
+                    }
                 }
             }
         }
-        let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
-        sqlx::query("DELETE FROM edge_invalidations WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM edge_invalidations WHERE id = ANY($1) AND claim_id = $2")
             .bind(&ids)
-            .execute(&mut *tx)
+            .bind(&claim_id)
+            .execute(&state.pool)
             .await?;
     }
     let next: Option<f64> = sqlx::query_scalar(
-        "SELECT EXTRACT(EPOCH FROM min(not_before) - now())::float8 FROM edge_invalidations",
+        "SELECT EXTRACT(EPOCH FROM min(not_before) - now())::float8 \
+         FROM edge_invalidations \
+         WHERE lease_expires_at IS NULL OR lease_expires_at <= now()",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(&state.pool)
     .await?;
-    tx.commit().await?;
     EDGE_PURGING.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(next.map(|seconds| {
         if rows.len() as i64 == EDGE_BATCH {
@@ -794,6 +862,7 @@ mod tests {
     use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
     use object_store::memory::InMemory;
     use std::{collections::VecDeque, sync::Arc};
+    use tokio::sync::Mutex;
 
     // A loopback-only test transport. Production core has no HTTP provider.
     impl PurgeTransport for String {
@@ -1083,7 +1152,14 @@ mod tests {
 
         // Scheduling must persist before dispatch. Saturate dispatch so these
         // tests never reach the production endpoint, even in the background.
-        let permits = DISPATCH.acquire_many(4).await.unwrap();
+        let mut permits = Vec::with_capacity(DISPATCH_LIMIT);
+        while permits.len() < DISPATCH_LIMIT {
+            if let Some(guard) = DispatchGuard::try_acquire() {
+                permits.push(guard);
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
         schedule(&state, job("cache", Some(&[hash(1), hash(1)])).unwrap())
             .await
             .unwrap();

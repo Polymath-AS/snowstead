@@ -13,11 +13,10 @@ use axum::{
 use prost::Message;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
     time::{Duration, Instant},
 };
-use tokio::io::AsyncReadExt;
-use tokio_util::io::ReaderStream;
+use tokio::sync::mpsc;
 
 use crate::{
     AppState,
@@ -60,9 +59,48 @@ const FALLBACK: Duration = Duration::from_secs(60 * 60);
 /// age (uploads never published, staging chunks, access markers, and the
 /// objects of retired generations): two hours is their minimum age, not a
 /// deadline, so no sweep is scheduled for it.
+const SWEEP_CHANNEL_CAPACITY: usize = 4096;
+
+/// Lock-free single-take slot for transferring the `mpsc::Receiver` from
+/// `Sweeps::new` to the single `maintain` consumer task without a `Mutex`.
+struct ReceiverSlot(AtomicPtr<mpsc::Receiver<String>>);
+
+impl ReceiverSlot {
+    fn new(rx: mpsc::Receiver<String>) -> Self {
+        Self(AtomicPtr::new(Box::into_raw(Box::new(rx))))
+    }
+
+    fn take(&self) -> Option<mpsc::Receiver<String>> {
+        let ptr = self.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: pointer was created by `Box::into_raw` in `new` and
+            // swapped to null atomically so it is reclaimed at most once.
+            Some(unsafe { *Box::from_raw(ptr) })
+        }
+    }
+}
+
+impl Drop for ReceiverSlot {
+    fn drop(&mut self) {
+        let ptr = *self.0.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: exclusive `&mut self` in `Drop`; pointer was created by
+            // `Box::into_raw` in `new` and not yet taken.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
 pub(crate) struct Sweeps {
     wake: Wake,
-    pending: Mutex<Pending>,
+    tx: mpsc::Sender<String>,
+    rx: ReceiverSlot,
+    targets: AtomicBool,
+    overflow: AtomicBool,
     settle: Duration,
     fallback: Duration,
 }
@@ -71,6 +109,7 @@ pub(crate) struct Sweeps {
 struct Pending {
     generations: HashSet<String>,
     targets: bool,
+    all_active: bool,
 }
 
 impl Default for Sweeps {
@@ -81,9 +120,13 @@ impl Default for Sweeps {
 
 impl Sweeps {
     pub(crate) fn new(settle: Duration, fallback: Duration) -> Self {
+        let (tx, rx) = mpsc::channel(SWEEP_CHANNEL_CAPACITY);
         Self {
             wake: Wake::default(),
-            pending: Mutex::default(),
+            tx,
+            rx: ReceiverSlot::new(rx),
+            targets: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
             settle,
             fallback,
         }
@@ -92,19 +135,20 @@ impl Sweeps {
     /// Call after the change, never before: a sweep that looks first records
     /// the old state and nothing asks for another.
     pub(crate) fn mark(&self, generation: &str) {
-        let mut pending = self.pending.lock().unwrap();
-        let added = !pending.generations.contains(generation)
-            && pending.generations.insert(generation.to_owned());
-        drop(pending);
-        // Later marks of a waiting generation join the pass already owed.
-        if added {
-            self.wake.wake();
+        match self.tx.try_send(generation.to_owned()) {
+            Ok(()) => self.wake.wake(),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !self.overflow.swap(true, Ordering::AcqRel) {
+                    self.wake.wake();
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
     /// Call after a commit that may have lowered a retention target.
     pub(crate) fn retarget(&self) {
-        self.pending.lock().unwrap().targets = true;
+        self.targets.store(true, Ordering::Release);
         self.wake.wake();
     }
 }
@@ -117,6 +161,10 @@ struct Collector {
     full: Instant,
     /// Retained bytes each generation was last observed to hold.
     sizes: HashMap<String, u64>,
+    /// Lock-free receiver for marked generations.
+    rx: Option<mpsc::Receiver<String>>,
+    /// Accumulated pending work owned exclusively by the collector task.
+    pending: Pending,
 }
 
 pub(crate) async fn maintain(state: AppState, stopped: tokio_util::sync::CancellationToken) {
@@ -128,6 +176,8 @@ pub(crate) async fn maintain(state: AppState, stopped: tokio_util::sync::Cancell
         next: start,
         full: start,
         sizes: HashMap::new(),
+        rx: sweeps.rx.take(),
+        pending: Pending::default(),
     };
     while pace.running() {
         let turn = tokio::select! {
@@ -142,6 +192,20 @@ pub(crate) async fn maintain(state: AppState, stopped: tokio_util::sync::Cancell
 }
 
 impl Collector {
+    fn drain_marks(&mut self, sweeps: &Sweeps) {
+        if let Some(rx) = &mut self.rx {
+            while let Ok(generation) = rx.try_recv() {
+                self.pending.generations.insert(generation);
+            }
+        }
+        if sweeps.targets.swap(false, Ordering::AcqRel) {
+            self.pending.targets = true;
+        }
+        if sweeps.overflow.swap(false, Ordering::AcqRel) {
+            self.pending.all_active = true;
+        }
+    }
+
     async fn turn(&mut self, state: &AppState) -> anyhow::Result<Turn> {
         let sweeps = &state.bazel;
         let now = Instant::now();
@@ -152,8 +216,9 @@ impl Collector {
         let full = now >= self.full;
         // Take the marks before reading anything, so a change that lands
         // during this pass asks for the next one.
-        let pending = std::mem::take(&mut *sweeps.pending.lock().unwrap());
-        if !full && !pending.targets && pending.generations.is_empty() {
+        self.drain_marks(sweeps);
+        let pending = std::mem::take(&mut self.pending);
+        if !full && !pending.all_active && !pending.targets && pending.generations.is_empty() {
             return Ok(Turn::Idle(Some(self.full - now)));
         }
         self.next = now + sweeps.settle;
@@ -165,9 +230,9 @@ impl Collector {
                 Ok(Turn::Worked)
             }
             Err(error) => {
-                let mut again = sweeps.pending.lock().unwrap();
-                again.generations.extend(pending.generations);
-                again.targets |= pending.targets;
+                self.pending.generations.extend(pending.generations);
+                self.pending.targets |= pending.targets;
+                self.pending.all_active |= pending.all_active;
                 Err(error)
             }
         }
@@ -183,7 +248,7 @@ async fn collect(
     pending: &Pending,
 ) -> anyhow::Result<u64> {
     use futures_util::{StreamExt, TryStreamExt, stream};
-    let mut active: Vec<(String, i64)> = if full || pending.targets {
+    let mut active: Vec<(String, i64)> = if full || pending.targets || pending.all_active {
         sqlx::query!(
             r#"SELECT generation AS "generation!", target AS "target!" FROM bazel_retention"#
         )
@@ -209,7 +274,8 @@ async fn collect(
         sizes.retain(|generation, _| generations.contains_key(generation));
     }
     active.retain(|(generation, target)| {
-        full || pending.generations.contains(generation)
+        full || pending.all_active
+            || pending.generations.contains(generation)
             // Never observed, or observed above what it may now retain.
             || sizes.get(generation).is_none_or(|size| *size > *target as u64)
     });
@@ -381,6 +447,18 @@ fn valid_digest(digest: &Digest) -> bool {
     digest.size_bytes >= 0 && cache::sha256_hex(&digest.hash)
 }
 
+async fn collect_stream(
+    mut stream: futures_util::stream::BoxStream<'static, std::io::Result<axum::body::Bytes>>,
+    size_hint: usize,
+) -> Result<Vec<u8>, ApiError> {
+    use futures_util::TryStreamExt;
+    let mut bytes = Vec::with_capacity(size_hint);
+    while let Some(chunk) = stream.try_next().await.map_err(failure)? {
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn blob(store: &store::Store, digest: &Digest) -> Result<Option<Vec<u8>>, ApiError> {
     if !valid_digest(digest) || digest.size_bytes > MAX_METADATA as i64 {
         return Err(ApiError::new(
@@ -388,8 +466,8 @@ async fn blob(store: &store::Store, digest: &Digest) -> Result<Option<Vec<u8>>, 
             "Invalid metadata digest",
         ));
     }
-    let Some(mut object) = store
-        .read_kind(Kind::Cas, &digest.hash)
+    let Some(object) = store
+        .read_kind_stream(Kind::Cas, &digest.hash)
         .await
         .map_err(failure)?
     else {
@@ -398,18 +476,13 @@ async fn blob(store: &store::Store, digest: &Digest) -> Result<Option<Vec<u8>>, 
     if object.metadata.size != digest.size_bytes as u64 {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    object
-        .reader
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(failure)?;
+    let bytes = collect_stream(object.stream, object.metadata.size as usize).await?;
     Ok(Some(bytes))
 }
 
 async fn complete(store: &store::Store, result: &ActionResult) -> Result<bool, ApiError> {
+    use futures_util::{StreamExt, TryStreamExt, stream};
     use sha2::{Digest as _, Sha256};
-    use std::collections::{BTreeMap, BTreeSet};
     let matches = |digest: &Digest, bytes: &[u8]| {
         valid_digest(digest)
             && digest.size_bytes as usize == bytes.len()
@@ -428,8 +501,9 @@ async fn complete(store: &store::Store, result: &ActionResult) -> Result<bool, A
         .checked_sub(result.output_files.len() + result.output_directories.len())
         .ok_or_else(exhausted)?;
     let mut remaining_tree_bytes = 16 * 1024 * 1024u64;
-    let mut trees = BTreeSet::new();
-    let mut references = BTreeSet::new();
+    let mut trees = HashSet::new();
+    let mut tree_digests = Vec::new();
+    let mut references = HashSet::new();
     for file in &result.output_files {
         let Some(digest) = &file.digest else {
             return Ok(false);
@@ -465,61 +539,72 @@ async fn complete(store: &store::Store, result: &ActionResult) -> Result<bool, A
         remaining_tree_bytes = remaining_tree_bytes
             .checked_sub(digest.size_bytes as u64)
             .ok_or_else(exhausted)?;
-        let Some(bytes) = blob(store, digest).await? else {
-            return Ok(false);
-        };
-        let tree = Tree::decode(bytes.as_slice())
-            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid output tree"))?;
-        let Some(root) = tree.root else {
-            return Ok(false);
-        };
-        let children: BTreeMap<_, _> = tree
-            .children
-            .into_iter()
-            .map(|directory| {
-                let encoded = directory.encode_to_vec();
-                (
-                    hex::encode(Sha256::digest(&encoded)),
-                    (encoded.len(), directory),
-                )
-            })
-            .collect();
-        let mut pending = vec![&root];
-        let mut seen = BTreeSet::new();
-        while let Some(directory) = pending.pop() {
-            remaining_nodes = remaining_nodes
-                .checked_sub(
-                    1 + directory.files.len()
-                        + directory.directories.len()
-                        + directory.symlinks.len(),
-                )
-                .ok_or_else(exhausted)?;
-            for file in &directory.files {
-                let Some(digest) = &file.digest else {
-                    return Ok(false);
-                };
-                references.insert((digest.hash.clone(), digest.size_bytes));
-            }
-            for child in &directory.directories {
-                let Some(digest) = &child.digest else {
-                    return Ok(false);
-                };
-                if !valid_digest(digest) {
-                    return Ok(false);
+        tree_digests.push(digest.clone());
+    }
+    if !tree_digests.is_empty() {
+        let mut fetched = stream::iter(tree_digests.into_iter().map(|digest| async move {
+            blob(store, &digest).await
+        }))
+        .buffer_unordered(16);
+        while let Some(maybe_bytes) = fetched.try_next().await? {
+            let Some(bytes) = maybe_bytes else {
+                return Ok(false);
+            };
+            let tree = Tree::decode(bytes.as_slice())
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid output tree"))?;
+            let Some(root) = tree.root else {
+                return Ok(false);
+            };
+            let children: HashMap<_, _> = tree
+                .children
+                .into_iter()
+                .map(|directory| {
+                    let encoded = directory.encode_to_vec();
+                    (
+                        hex::encode(Sha256::digest(&encoded)),
+                        (encoded.len(), directory),
+                    )
+                })
+                .collect();
+            let mut pending = vec![&root];
+            let mut seen = HashSet::new();
+            while let Some(directory) = pending.pop() {
+                remaining_nodes = remaining_nodes
+                    .checked_sub(
+                        1 + directory.files.len()
+                            + directory.directories.len()
+                            + directory.symlinks.len(),
+                    )
+                    .ok_or_else(exhausted)?;
+                for file in &directory.files {
+                    let Some(digest) = &file.digest else {
+                        return Ok(false);
+                    };
+                    references.insert((digest.hash.clone(), digest.size_bytes));
                 }
-                let Some((length, directory)) = children.get(&digest.hash) else {
-                    return Ok(false);
-                };
-                if *length != digest.size_bytes as usize {
-                    return Ok(false);
-                }
-                if seen.insert(digest.hash.clone()) {
-                    pending.push(directory)
+                for child in &directory.directories {
+                    let Some(digest) = &child.digest else {
+                        return Ok(false);
+                    };
+                    if !valid_digest(digest) {
+                        return Ok(false);
+                    }
+                    let Some((length, directory)) = children.get(&digest.hash) else {
+                        return Ok(false);
+                    };
+                    if *length != digest.size_bytes as usize {
+                        return Ok(false);
+                    }
+                    if seen.insert(digest.hash.clone()) {
+                        pending.push(directory)
+                    }
                 }
             }
         }
     }
-    use futures_util::{StreamExt, TryStreamExt, stream};
+    if references.is_empty() {
+        return Ok(true);
+    }
     let mut checks = stream::iter(references.into_iter().map(|(hash, size_bytes)| async move {
         let digest = Digest { hash, size_bytes };
         if !valid_digest(&digest) {
@@ -560,18 +645,17 @@ pub(super) async fn read_action_result(
     store: &store::Store,
     hash: &str,
 ) -> Result<ActionRead, ApiError> {
-    let Some(mut object) = store.read_kind(Kind::Ac, hash).await.map_err(failure)? else {
+    let Some(object) = store
+        .read_kind_stream(Kind::Ac, hash)
+        .await
+        .map_err(failure)?
+    else {
         return Ok(ActionRead::Missing);
     };
     if object.metadata.size > MAX_METADATA as u64 {
         return Ok(ActionRead::TooLarge);
     }
-    let mut bytes = Vec::new();
-    object
-        .reader
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(failure)?;
+    let bytes = collect_stream(object.stream, object.metadata.size as usize).await?;
     let Ok(result) = ActionResult::decode(bytes.as_slice()) else {
         return Ok(ActionRead::InvalidEncoding);
     };
@@ -735,7 +819,7 @@ async fn http(
         (size, body)
     } else {
         let object = store
-            .read_kind(Kind::Cas, &digest)
+            .read_kind_stream(Kind::Cas, &digest)
             .await
             .map_err(failure)?
             .ok_or_else(cache::not_found)?;
@@ -743,10 +827,7 @@ async fn http(
         let body = if method == Method::HEAD {
             cache::empty_stream_body()
         } else {
-            Body::from_stream(ReaderStream::with_capacity(
-                object.reader,
-                cache::STREAM_CHUNK_BYTES,
-            ))
+            Body::from_stream(object.stream)
         };
         (size, body)
     };

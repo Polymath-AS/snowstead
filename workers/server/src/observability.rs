@@ -163,10 +163,22 @@ impl RequestObservation {
         }
         let mut attributes = self.attributes;
         attributes.push(KeyValue::new("status", i64::from(status.as_u16())));
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let body_done = axum::body::HttpBody::is_end_stream(response.body())
+            || axum::body::HttpBody::size_hint(response.body())
+                .exact()
+                .is_some();
         if let Some(metrics) = MEASUREMENTS.get() {
-            metrics
-                .headers
-                .record(self.started.elapsed().as_secs_f64(), &attributes);
+            metrics.headers.record(elapsed, &attributes);
+            if body_done {
+                attributes.push(KeyValue::new("completion", "complete"));
+                metrics.body.record(elapsed, &attributes);
+            }
+        }
+        // Skip heap-allocating BodyStream/StreamBody wrappers for empty or
+        // already-buffered in-memory responses (narinfos, JSON, 204, 304, 404).
+        if body_done {
+            return response;
         }
         let (parts, body) = response.into_parts();
         let stream = ObservedStream {
@@ -177,7 +189,7 @@ impl RequestObservation {
                 metric: Metric::Body,
                 completed: false,
             },
-            span: self.span,
+            _span: self.span,
         };
         Response::from_parts(parts, axum::body::Body::new(StreamBody::new(stream)))
     }
@@ -273,13 +285,14 @@ pub(crate) fn future<F: Future>(future: F, label: &'static str) -> impl Future<O
 pub(crate) struct ObservedStream<S> {
     inner: Pin<Box<S>>,
     operation: Operation,
-    span: Span,
+    _span: Span,
 }
 impl<S: Stream> Stream for ObservedStream<S> {
     type Item = S::Item;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let _entered = this.span.enter();
+        // Avoid entering/exiting the tracing span on every streamed data chunk;
+        // keeping `_span` alive on the stream records its full lifetime on drop.
         let result = this.inner.as_mut().poll_next(cx);
         if matches!(result, Poll::Ready(None)) {
             this.operation.completed = true;
@@ -292,6 +305,6 @@ pub(crate) fn stream<S: Stream>(stream: S, label: &'static str) -> ObservedStrea
     ObservedStream {
         inner: Box::pin(stream),
         operation: Operation::new(label),
-        span: tracing::info_span!(target: "snowstead_observability", "operation", otel.name = label),
+        _span: tracing::info_span!(target: "snowstead_observability", "operation", otel.name = label),
     }
 }

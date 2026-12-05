@@ -1,12 +1,11 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{HashSet, VecDeque},
     pin::Pin,
 };
 
-use axum::body::Body;
-use futures_util::{Stream, StreamExt, stream};
+use axum::body::{Body, Bytes};
+use futures_util::{Stream, StreamExt, stream, stream::FuturesUnordered};
 use prost::Message;
-use tokio_util::io::ReaderStream;
 use tonic::{Request, Response, Status};
 
 use super::{
@@ -271,7 +270,7 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
                 }
             }
         }))
-        .buffer_unordered(8)
+        .buffer_unordered(32)
         .collect()
         .await;
         Ok(Response::new(BatchUpdateBlobsResponse { responses }))
@@ -318,7 +317,7 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
                 }
             }
         }))
-        .buffer_unordered(8)
+        .buffer_unordered(32)
         .collect()
         .await;
         Ok(Response::new(BatchReadBlobsResponse { responses }))
@@ -338,26 +337,42 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
             return Err(Status::invalid_argument("Invalid page token"));
         }
         let root = digest(request.root_digest)?;
+        const GET_TREE_CONCURRENCY: usize = 16;
         let pending = VecDeque::from([root]);
+        let in_flight = FuturesUnordered::new();
         let stream = stream::try_unfold(
-            (store, pending, BTreeSet::new()),
-            |(store, mut pending, mut seen)| async move {
-                while let Some(digest) = pending.pop_front() {
-                    if !seen.insert(digest.hash.clone()) {
-                        continue;
+            (store, pending, HashSet::new(), in_flight, false),
+            |(store, mut pending, mut seen, mut in_flight, mut root_checked)| async move {
+                loop {
+                    while in_flight.len() < GET_TREE_CONCURRENCY {
+                        let Some(digest) = pending.pop_front() else {
+                            break;
+                        };
+                        if !seen.insert(digest.hash.clone()) {
+                            continue;
+                        }
+                        if seen.len() > 100_000 {
+                            return Err(Status::resource_exhausted(
+                                "Directory tree exceeds traversal limit",
+                            ));
+                        }
+                        let store = store.clone();
+                        in_flight.push(async move { blob(&store, &digest).await.map_err(status) });
+                        if !root_checked {
+                            break;
+                        }
                     }
-                    if seen.len() > 100_000 {
-                        return Err(Status::resource_exhausted(
-                            "Directory tree exceeds traversal limit",
-                        ));
-                    }
-                    let Some(bytes) = blob(&store, &digest).await.map_err(status)? else {
-                        if seen.len() == 1 {
+                    let Some(result) = in_flight.next().await else {
+                        return Ok(None);
+                    };
+                    let Some(bytes) = result? else {
+                        if !root_checked {
                             return Err(Status::not_found("Directory root missing"));
                         }
                         // Evicted descendants do not hide available siblings.
                         continue;
                     };
+                    root_checked = true;
                     let directory = Directory::decode(bytes.as_slice())
                         .map_err(|_| Status::data_loss("Invalid directory"))?;
                     for child in &directory.directories {
@@ -368,7 +383,7 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
                             .ok_or_else(|| Status::data_loss("Invalid child digest"))?;
                         pending.push_back(child);
                     }
-                    if pending.len() > 100_000 {
+                    if pending.len() + in_flight.len() > 100_000 {
                         return Err(Status::resource_exhausted(
                             "Directory tree exceeds traversal limit",
                         ));
@@ -378,10 +393,9 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
                             directories: vec![directory],
                             next_page_token: String::new(),
                         },
-                        (store, pending, seen),
+                        (store, pending, seen, in_flight, root_checked),
                     )));
                 }
-                Ok(None)
             },
         );
         Ok(Response::new(Box::pin(stream)))
@@ -509,55 +523,54 @@ impl ByteStream for Cache {
             return Err(Status::out_of_range("Read offset exceeds blob size"));
         }
         let object = store
-            .read_kind(Kind::Cas, &digest.hash)
+            .read_kind_stream_range(
+                Kind::Cas,
+                &digest.hash,
+                digest.size_bytes as u64,
+                request.read_offset as u64,
+                request.read_limit as u64,
+            )
             .await
             .map_err(io)?
             .ok_or_else(|| Status::not_found("Blob not found"))?;
-        if object.metadata.size != digest.size_bytes as u64 {
-            return Err(Status::not_found("Blob size mismatch"));
-        }
-        let start = request.read_offset as u64;
-        let end = if request.read_limit == 0 {
-            object.metadata.size
-        } else {
-            start
-                .saturating_add(request.read_limit as u64)
-                .min(object.metadata.size)
-        };
-        if start == end {
-            return Ok(Response::new(Box::pin(stream::empty())));
-        }
-        let reader = if start == 0 && end == object.metadata.size {
-            object.reader
-        } else {
-            let object = self
-                .0
-                .storage
-                .private_store()
-                .get_opts(
-                    &object.metadata.location,
-                    object_store::GetOptions {
-                        range: Some((start..end).into()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|_| Status::unavailable("Blob range read failed"))?;
-            let stream = object
-                .into_stream()
-                .map(|value| value.map_err(std::io::Error::other));
-            Box::new(tokio_util::io::StreamReader::new(stream))
-                as Box<dyn tokio::io::AsyncRead + Unpin + Send>
-        };
-        Ok(Response::new(Box::pin(
-            ReaderStream::with_capacity(reader, cache::STREAM_CHUNK_BYTES).map(|value| {
-                value
-                    .map(|data| bs::ReadResponse {
-                        data: data.to_vec(),
-                    })
-                    .map_err(io)
-            }),
-        )))
+        // Stream zero-copy `Bytes` chunks directly from object storage; only
+        // split oversized chunks (e.g. in-memory test store) so each gRPC frame
+        // stays well below Tonic's decoding limit.
+        let responses = stream::try_unfold(
+            (object.stream, Bytes::new()),
+            |(mut inner, mut pending)| async move {
+                loop {
+                    if !pending.is_empty() {
+                        let chunk = if pending.len() > cache::STREAM_CHUNK_BYTES {
+                            pending.split_to(cache::STREAM_CHUNK_BYTES)
+                        } else {
+                            std::mem::take(&mut pending)
+                        };
+                        return Ok(Some((
+                            bs::ReadResponse { data: chunk.into() },
+                            (inner, pending),
+                        )));
+                    }
+                    match inner.next().await {
+                        Some(Ok(data)) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if data.len() <= cache::STREAM_CHUNK_BYTES {
+                                return Ok(Some((
+                                    bs::ReadResponse { data: data.into() },
+                                    (inner, pending),
+                                )));
+                            }
+                            pending = data;
+                        }
+                        Some(Err(error)) => return Err(io(error)),
+                        None => return Ok(None),
+                    }
+                }
+            },
+        );
+        Ok(Response::new(Box::pin(responses)))
     }
 
     async fn write(
@@ -590,11 +603,33 @@ impl ByteStream for Cache {
                     "Blob exceeds advertised size limit",
                 ));
             }
-            let (mut offset, completed) = match store.upload_status(&name, &digest.hash, size).await
-            {
-                Ok(status) => status,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, false),
-                Err(error) => return Err(io(error)),
+            if first.write_offset < 0 {
+                return Err(Status::out_of_range(
+                    "Write offset does not match committed bytes",
+                ));
+            }
+            let (mut offset, completed, loaded_session) = if first.write_offset == 0 {
+                // Skip the guaranteed-404 session GET on fresh uploads starting at
+                // offset 0; still check CAS existence for fast deduplication.
+                let exists = store
+                    .stat_kind(Kind::Cas, &digest.hash)
+                    .await
+                    .map_err(io)?
+                    .is_some_and(|object| object.size == size);
+                if exists {
+                    (size, true, None)
+                } else {
+                    (0, false, None)
+                }
+            } else {
+                match store
+                    .upload_status_with_session(&name, &digest.hash, size)
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, false, None),
+                    Err(error) => return Err(io(error)),
+                }
             };
             if completed {
                 return Ok(Response::new(bs::WriteResponse {
@@ -700,6 +735,7 @@ impl ByteStream for Cache {
                         &digest.hash,
                         size,
                         offset,
+                        loaded_session,
                         Body::from_stream(incoming),
                         finished.clone(),
                     )

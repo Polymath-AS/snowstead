@@ -10,9 +10,46 @@ use base64::{
     engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
 };
 use ed25519_dalek::{Signer, SigningKey};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use zeroize::Zeroizing;
 
 use crate::{cache, config::Config, error::ApiError};
+
+const MAX_CACHED_CIPHERS: usize = 16;
+const MAX_CACHED_KEYS: usize = 512;
+
+#[derive(Hash, PartialEq, Eq)]
+enum SigningCacheKey {
+    PerCache {
+        master_key: String,
+        cache_id: i32,
+        name: String,
+        public: String,
+        sealed: String,
+    },
+    Shared {
+        name: String,
+        private_key: String,
+    },
+}
+
+struct ThreadSigningCache {
+    ciphers: HashMap<String, Aes256Gcm>,
+    keys: HashMap<SigningCacheKey, Arc<SigningKey>>,
+}
+
+impl ThreadSigningCache {
+    fn new() -> Self {
+        Self {
+            ciphers: HashMap::new(),
+            keys: HashMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SIGNING_CACHE: RefCell<ThreadSigningCache> = RefCell::new(ThreadSigningCache::new());
+}
 
 const NIX32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
@@ -189,9 +226,19 @@ fn unseal(
     name: &str,
     public: &str,
     sealed: &str,
-) -> Result<SigningKey, ApiError> {
+) -> Result<Arc<SigningKey>, ApiError> {
     if !valid_name(name) {
         return Err(signing_error());
+    }
+    let cache_key = SigningCacheKey::PerCache {
+        master_key: config.signing_master_key.clone(),
+        cache_id,
+        name: name.to_owned(),
+        public: public.to_owned(),
+        sealed: sealed.to_owned(),
+    };
+    if let Some(hit) = SIGNING_CACHE.with(|c| c.borrow().keys.get(&cache_key).cloned()) {
+        return Ok(hit);
     }
     let (material, aad) = match SealedFormat::parse(sealed).ok_or_else(signing_error)? {
         SealedFormat::V1(material) => (material, format!("cache:{cache_id}").into_bytes()),
@@ -200,18 +247,28 @@ fn unseal(
             serde_json::to_vec(&("v2", cache_id, id, name, public)).map_err(|_| signing_error())?,
         ),
     };
-    let master = decode_key(&config.signing_master_key)?;
-    if master.len() != 32 {
-        return Err(signing_error());
-    }
-    let cipher = Aes256Gcm::new_from_slice(&master).map_err(|_| signing_error())?;
     let ciphertext = decode_key(material)?;
     // 12-byte IV + 64-byte Nix secret + 16-byte authentication tag.
     if ciphertext.len() != 92 {
         return Err(signing_error());
     }
     let nonce = Nonce::try_from(&ciphertext[..12]).map_err(|_| signing_error())?;
-    let secret = Zeroizing::new(
+    let secret = SIGNING_CACHE.with(|c| -> Result<Zeroizing<Vec<u8>>, ApiError> {
+        let mut cache = c.borrow_mut();
+        if !cache.ciphers.contains_key(&config.signing_master_key) {
+            let master = decode_key(&config.signing_master_key)?;
+            if master.len() != 32 {
+                return Err(signing_error());
+            }
+            let cipher = Aes256Gcm::new_from_slice(&master).map_err(|_| signing_error())?;
+            if cache.ciphers.len() >= MAX_CACHED_CIPHERS {
+                cache.ciphers.clear();
+            }
+            cache
+                .ciphers
+                .insert(config.signing_master_key.clone(), cipher);
+        }
+        let cipher = &cache.ciphers[&config.signing_master_key];
         cipher
             .decrypt(
                 &nonce,
@@ -220,12 +277,21 @@ fn unseal(
                     aad: &aad,
                 },
             )
-            .map_err(|_| signing_error())?,
-    );
+            .map(Zeroizing::new)
+            .map_err(|_| signing_error())
+    })?;
     let key = import_key(&secret)?;
     if public != format!("{name}:{}", STANDARD.encode(key.verifying_key().as_bytes())) {
         return Err(signing_error());
     }
+    let key = Arc::new(key);
+    SIGNING_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.keys.len() >= MAX_CACHED_KEYS {
+            cache.keys.clear();
+        }
+        cache.keys.insert(cache_key, key.clone());
+    });
     Ok(key)
 }
 
@@ -236,7 +302,7 @@ pub(crate) fn select_key(
     name: Option<&str>,
     public: Option<&str>,
     sealed: Option<&str>,
-) -> Result<Option<(String, SigningKey)>, ApiError> {
+) -> Result<Option<(String, Arc<SigningKey>)>, ApiError> {
     match CacheSigningConfig::from_columns(name, public, sealed)? {
         CacheSigningConfig::PerCache {
             name,
@@ -256,11 +322,23 @@ pub(crate) fn select_key(
             if !valid_name(&config.signing_key_name) {
                 return Err(signing_error());
             }
+            let cache_key = SigningCacheKey::Shared {
+                name: config.signing_key_name.clone(),
+                private_key: config.signing_private_key.clone(),
+            };
+            if let Some(hit) = SIGNING_CACHE.with(|c| c.borrow().keys.get(&cache_key).cloned()) {
+                return Ok(Some((config.signing_key_name.clone(), hit)));
+            }
             let secret = decode_key(&config.signing_private_key)?;
-            Ok(Some((
-                config.signing_key_name.clone(),
-                import_key(&secret)?,
-            )))
+            let key = Arc::new(import_key(&secret)?);
+            SIGNING_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                if cache.keys.len() >= MAX_CACHED_KEYS {
+                    cache.keys.clear();
+                }
+                cache.keys.insert(cache_key, key.clone());
+            });
+            Ok(Some((config.signing_key_name.clone(), key)))
         }
     }
 }
@@ -305,7 +383,7 @@ pub async fn render<'a>(
         cache_path,
         is_private,
         nar,
-        key.as_ref().map(|(name, key)| (name.as_str(), key)),
+        key.as_ref().map(|(name, key)| (name.as_str(), key.as_ref())),
     )
 }
 

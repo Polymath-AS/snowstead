@@ -240,13 +240,19 @@ async fn cancellation_closes_the_locked_dedicated_session() -> Result<()> {
         let task = tokio::spawn(async move { migrations::rebaseline(&task_pool).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let held: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))")
-                    .fetch_one(&pool).await?;
-                if held { break; }
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'migration-budget-test' AND wait_event_type = 'Lock')",
+                )
+                .fetch_one(&pool)
+                .await?;
+                if waiting {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             Ok::<(), anyhow::Error>(())
-        }).await??;
+        })
+        .await??;
         let connections: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'migration-budget-test'")
             .fetch_one(&pool).await?;
         assert_eq!(connections, 1, "migrations must stay within the pool's connection budget");

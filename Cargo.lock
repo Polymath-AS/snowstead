@@ -2864,6 +2864,8 @@ dependencies = [
  "hotpath",
  "http-body-util",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "log",
  "object_store",
  "opentelemetry",

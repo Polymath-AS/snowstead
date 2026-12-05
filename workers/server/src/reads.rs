@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use axum::{
     body::Body,
@@ -7,14 +10,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
-use tokio_util::io::ReaderStream;
 
 use crate::{
     AppState,
     auth::authorize_read,
     cache::{
-        NAME_MAX, SLUG_MAX, STREAM_CHUNK_BYTES, cache_path, empty_stream_body, etag_matches,
-        nix32_hash, sha256_hex, valid_name,
+        NAME_MAX, SLUG_MAX, cache_path, empty_stream_body, etag_matches, nix32_hash, sha256_hex,
+        valid_name,
     },
     error::ApiError,
     protocol_policy::CallerLimit,
@@ -28,32 +30,46 @@ const EDGE_TTL: &str = "max-age=3600";
 /// keep; it forces `no-store` on everything else.
 #[derive(Clone, Copy)]
 pub(crate) struct EdgeCacheable;
-static ACCESS_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+const MAX_ACCESS_WRITES: usize = 32;
+static ACCESS_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+struct AccessWriteGuard;
+
+impl AccessWriteGuard {
+    fn try_acquire() -> Option<Self> {
+        ACCESS_WRITES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_ACCESS_WRITES).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AccessWriteGuard {
+    fn drop(&mut self) {
+        ACCESS_WRITES.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Stamp a publication the narinfo read found due. Readers skip this round
-/// trip while the stamp is fresh; SKIP LOCKED ensures concurrent readers,
-/// eviction, or retention never pile up behind a row lock.
+/// trip while the stamp is fresh; lock-free predicate update avoids row locks.
 fn record_access(state: &AppState, cache: i32, hash: &str) {
     // LRU telemetry is best-effort, not part of delivering bytes. Bound tasks
     // rather than growing a per-path map or queue behind the database pool.
-    let Ok(permit) = ACCESS_WRITES.try_acquire() else {
+    let Some(guard) = AccessWriteGuard::try_acquire() else {
         return;
     };
     let owned = state.clone();
     let hash = hash.to_owned();
     state.tasks.spawn(async move {
-        let _permit = permit;
+        let _guard = guard;
         if sqlx::query(
             "UPDATE published_paths \
              SET last_accessed_at = NOW() \
-             WHERE id = ( \
-                 SELECT id \
-                 FROM published_paths \
-                 WHERE cache_id = $1 \
-                     AND store_path_hash = $2 \
-                     AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes') \
-                 FOR NO KEY UPDATE SKIP LOCKED \
-             )",
+             WHERE cache_id = $1 \
+                 AND store_path_hash = $2 \
+                 AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')",
         )
         .bind(cache)
         .bind(hash)
@@ -509,14 +525,14 @@ async fn nar(
     } else {
         state
             .storage
-            .open(private, key)
+            .open_stream(private, key)
             .await
-            .map(|object| (object.metadata, Some(object.reader)))
+            .map(|object| (object.metadata, Some(object.stream)))
     } {
         Ok(object) => object,
         Err(error) => return storage_error(error, private),
     };
-    let (metadata, reader) = object;
+    let (metadata, stream) = object;
     let size = metadata.size;
     if let Some((id, org)) = scope
         && request.method == Method::GET
@@ -524,11 +540,8 @@ async fn nar(
         // Like the hosted read path; HEADs do not count.
         record_transfer(state, org, id, size);
     }
-    let body = reader.map_or_else(Body::empty, |reader| {
-        Body::from_stream(crate::profile_stream!(
-            ReaderStream::with_capacity(reader, STREAM_CHUNK_BYTES),
-            label = "reads.nar_body"
-        ))
+    let body = stream.map_or_else(Body::empty, |stream| {
+        Body::from_stream(crate::profile_stream!(stream, label = "reads.nar_body"))
     });
     Ok((
         [
@@ -655,7 +668,7 @@ fn scoped_narinfo(
     let body = signing::render_at(
         &url,
         &nar,
-        key.as_ref().map(|(name, key)| (name.as_str(), key)),
+        key.as_ref().map(|(name, key)| (name.as_str(), key.as_ref())),
     )?;
     let etag = format!("\"{}\"", hex::encode(Sha256::digest(body.as_bytes())));
     // Key activation can change these bytes without changing publication time.

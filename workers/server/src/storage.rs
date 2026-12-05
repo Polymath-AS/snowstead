@@ -1,14 +1,25 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    ops::Range,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes},
     http::StatusCode,
 };
-use futures_util::{Stream, StreamExt, TryStreamExt, stream::FuturesUnordered};
-use http_body_util::StreamBody;
+use futures_util::{
+    Stream, StreamExt, TryStreamExt,
+    stream::{BoxStream, FuturesUnordered},
+};
+use http_body_util::{BodyStream, StreamBody};
 use object_store::{
-    Attribute, Attributes, ClientOptions, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMultipartOptions, PutOptions,
+    Attribute, Attributes, ClientOptions, GetOptions, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions,
     aws::{AmazonS3, AmazonS3Builder},
     client::{
         HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
@@ -18,21 +29,22 @@ use object_store::{
     path::Path,
 };
 use sha2::{Digest, Sha256};
-use tokio::{
-    io::AsyncRead,
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-};
+use tokio::{io::AsyncRead, sync::oneshot};
 use tokio_util::io::StreamReader;
 
 use crate::{
+    app::{AtomicSlots, SlotGuard},
     config::{Config, ResourceLimits},
     error::ApiError,
 };
 
+/// Lock-free RAII memory budget guard for buffered/multipart uploads.
+pub(crate) type UploadMemoryGuard = SlotGuard;
+
 // Equal-sized parts satisfy R2's non-final-part rule. Larger
 // objects need larger parts to stay within its 10,000-part limit.
 const PART_SIZE: usize = 8 * 1024 * 1024;
-const UPLOAD_BUFFERS: usize = 3;
+const UPLOAD_BUFFERS: usize = 8;
 const MAX_OBJECT_SIZE: u64 = 5 * 1024_u64.pow(4);
 // Bound aggregate application-owned part buffers, including large legal objects.
 const MEMORY_UNIT: usize = 1024 * 1024;
@@ -63,8 +75,46 @@ struct StreamingTransport {
     inner: HttpClient,
 }
 
-fn network_timeout(error: tokio::time::error::Elapsed) -> HttpError {
-    HttpError::new(HttpErrorKind::Timeout, error)
+fn network_timeout() -> HttpError {
+    HttpError::new(
+        HttpErrorKind::Timeout,
+        io::Error::new(io::ErrorKind::TimedOut, "Object storage read timed out"),
+    )
+}
+
+/// Streams HTTP response frames while timing only demanded stalls (`Poll::Pending`),
+/// reusing a single pinned `Sleep` instead of registering a new timer per frame.
+struct TimeoutBodyStream {
+    body: Pin<Box<BodyStream<HttpResponseBody>>>,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    armed: bool,
+}
+
+impl Stream for TimeoutBodyStream {
+    type Item = <BodyStream<HttpResponseBody> as Stream>::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.body.as_mut().poll_next(cx) {
+            Poll::Ready(item) => {
+                this.armed = false;
+                Poll::Ready(item)
+            }
+            Poll::Pending => {
+                if !this.armed {
+                    this.sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + NETWORK_TIMEOUT);
+                    this.armed = true;
+                }
+                if this.sleep.as_mut().poll(cx).is_ready() {
+                    this.armed = false;
+                    return Poll::Ready(Some(Err(network_timeout())));
+                }
+                Poll::Pending
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -74,17 +124,13 @@ impl HttpService for StreamingTransport {
         // parts and waiting for headers, but never the lifetime of a GET body.
         let response = tokio::time::timeout(NETWORK_TIMEOUT, self.inner.execute(request))
             .await
-            .map_err(network_timeout)??;
+            .map_err(|_| network_timeout())??;
         let (parts, body) = response.into_parts();
-        let frames = futures_util::stream::try_unfold(body, |mut body| async move {
-            let frame =
-                tokio::time::timeout(NETWORK_TIMEOUT, http_body_util::BodyExt::frame(&mut body))
-                    .await
-                    .map_err(network_timeout)?;
-            frame
-                .transpose()
-                .map(|frame| frame.map(|frame| (frame, body)))
-        });
+        let frames = TimeoutBodyStream {
+            body: Box::pin(BodyStream::new(body)),
+            sleep: Box::pin(tokio::time::sleep(NETWORK_TIMEOUT)),
+            armed: false,
+        };
         Ok(HttpResponse::from_parts(
             parts,
             HttpResponseBody::new(StreamBody::new(frames)),
@@ -98,13 +144,19 @@ pub struct Storage {
     private: Arc<dyn ObjectStore>,
     multipart: Option<[Arc<AmazonS3>; 2]>,
     private_url: Option<reqwest::Url>,
-    upload_memory: Arc<Semaphore>,
+    upload_memory: Arc<AtomicSlots>,
     max_part_size: usize,
 }
 
 pub struct StoredObject {
     pub metadata: ObjectMeta,
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
+}
+
+/// Zero-copy streaming object directly backed by `object_store::GetResult::into_stream`.
+pub struct StoredStream {
+    pub metadata: ObjectMeta,
+    pub stream: BoxStream<'static, io::Result<Bytes>>,
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure_all)]
@@ -148,7 +200,7 @@ impl Storage {
                 config.r2_endpoint.trim_end_matches('/'),
                 config.r2_bucket_name
             ))?),
-            upload_memory: Arc::new(Semaphore::new(config.resources.upload_buffer_mib)),
+            upload_memory: Arc::new(AtomicSlots::new(config.resources.upload_buffer_mib)),
             max_part_size: config.resources.upload_part_mib * MEMORY_UNIT,
         })
     }
@@ -159,13 +211,15 @@ impl Storage {
             private,
             multipart: None,
             private_url: None,
-            upload_memory: Arc::new(Semaphore::new(ResourceLimits::default().upload_buffer_mib)),
+            upload_memory: Arc::new(AtomicSlots::new(
+                ResourceLimits::default().upload_buffer_mib,
+            )),
             max_part_size: ResourceLimits::default().upload_part_mib * MEMORY_UNIT,
         }
     }
 
     pub(crate) fn configure_limits(&mut self, limits: &ResourceLimits) {
-        self.upload_memory = Arc::new(Semaphore::new(limits.upload_buffer_mib));
+        self.upload_memory = Arc::new(AtomicSlots::new(limits.upload_buffer_mib));
         self.max_part_size = limits.upload_part_mib * MEMORY_UNIT;
     }
 
@@ -341,10 +395,10 @@ impl Storage {
         self.private.clone()
     }
 
-    pub(crate) fn upload_buffer(&self, bytes: usize) -> Result<OwnedSemaphorePermit, ApiError> {
+    pub(crate) fn upload_buffer(&self, bytes: usize) -> Result<UploadMemoryGuard, ApiError> {
         self.upload_memory
             .clone()
-            .try_acquire_many_owned(bytes.div_ceil(MEMORY_UNIT) as u32)
+            .try_acquire_many_owned(bytes.div_ceil(MEMORY_UNIT))
             .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Upload memory exhausted"))
     }
 
@@ -353,6 +407,22 @@ impl Storage {
         tracing::instrument(target = "snowstead_observability", skip_all, name = "storage.open")
     )]
     pub async fn open(&self, private: bool, key: &str) -> io::Result<StoredObject> {
+        let StoredStream { metadata, stream } = self.open_stream(private, key).await?;
+        let reader = Box::new(StreamReader::new(stream));
+        Ok(StoredObject { metadata, reader })
+    }
+
+    /// Zero-copy streaming download directly from `object_store`, avoiding
+    /// `StreamReader -> ReaderStream` double-buffering on HTTP/gRPC responses.
+    #[cfg_attr(
+        feature = "observability",
+        tracing::instrument(
+            target = "snowstead_observability",
+            skip_all,
+            name = "storage.open_stream"
+        )
+    )]
+    pub async fn open_stream(&self, private: bool, key: &str) -> io::Result<StoredStream> {
         let object = self
             .store(private)
             .get(&object_path(key)?)
@@ -360,13 +430,44 @@ impl Storage {
             .map_err(io_error)?;
         let metadata = object.meta.clone();
         let stream = object.into_stream().map_err(io_error);
-        #[cfg(any(feature = "profiling", feature = "observability"))]
-        let stream = Box::pin(crate::profile_stream!(
-            stream,
-            label = "storage.object_body"
-        ));
-        let reader = Box::new(StreamReader::new(stream));
-        Ok(StoredObject { metadata, reader })
+        Ok(StoredStream {
+            metadata,
+            stream: Box::pin(stream),
+        })
+    }
+
+    /// Zero-copy ranged streaming download directly from `object_store`.
+    #[cfg_attr(
+        feature = "observability",
+        tracing::instrument(
+            target = "snowstead_observability",
+            skip_all,
+            name = "storage.open_stream_range"
+        )
+    )]
+    pub async fn open_stream_range(
+        &self,
+        private: bool,
+        key: &str,
+        range: Range<u64>,
+    ) -> io::Result<StoredStream> {
+        let object = self
+            .store(private)
+            .get_opts(
+                &object_path(key)?,
+                GetOptions {
+                    range: Some(range.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(io_error)?;
+        let metadata = object.meta.clone();
+        let stream = object.into_stream().map_err(io_error);
+        Ok(StoredStream {
+            metadata,
+            stream: Box::pin(stream),
+        })
     }
 
     #[cfg_attr(
@@ -439,19 +540,29 @@ impl Storage {
             expected_size,
         )
         .await
-        .map_err(|error| match error {
-            UploadError::Size => ApiError::new(StatusCode::BAD_REQUEST, "File size mismatch"),
-            UploadError::TooLarge => ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Object exceeds storage size or MAX_UPLOAD_PART_MIB limit",
-            ),
-            UploadError::Busy => {
-                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Upload capacity exhausted")
-            }
-            UploadError::Io(_) => {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-            }
-        })
+        .map_err(map_upload_error)
+    }
+
+    /// Stream an upload without computing SHA-256 (for pre-verified Nix streams
+    /// and protocols like sccache that do not verify a content hash).
+    pub async fn write_body_unhashed(
+        &self,
+        private: bool,
+        key: &str,
+        body: Body,
+        expected_size: u64,
+    ) -> Result<(), ApiError> {
+        self.upload_inner(
+            private,
+            key,
+            body.into_data_stream().map_err(io::Error::other),
+            expected_size,
+            false,
+            false,
+        )
+        .await
+        .map(|_| ())
+        .map_err(map_upload_error)
     }
 
     #[cfg_attr(
@@ -468,7 +579,7 @@ impl Storage {
     where
         S: Stream<Item = io::Result<Bytes>>,
     {
-        self.upload_inner(private, key, stream, expected_size, false)
+        self.upload_inner(private, key, stream, expected_size, false, true)
             .await
             .map(|(hash, _)| hash)
     }
@@ -487,6 +598,7 @@ impl Storage {
             body.into_data_stream().map_err(io::Error::other),
             expected_size,
             true,
+            true,
         )
         .await
         .map_err(UploadError::into_io)
@@ -499,6 +611,7 @@ impl Storage {
         stream: S,
         expected_size: u64,
         allow_short: bool,
+        compute_hash: bool,
     ) -> Result<(String, u64), UploadError>
     where
         S: Stream<Item = io::Result<Bytes>>,
@@ -518,19 +631,21 @@ impl Storage {
         let mut memory = self
             .upload_memory
             .clone()
-            .try_acquire_many_owned(buffer_size.div_ceil(MEMORY_UNIT) as u32)
+            .try_acquire_many_owned(buffer_size.div_ceil(MEMORY_UNIT))
             .map_err(|_| UploadError::Busy)?;
         let stream = crate::profile_stream!(stream, label = "storage.upload_body");
         futures_util::pin_mut!(stream);
         if expected_size < PART_SIZE as u64 {
             let mut buffer = Vec::with_capacity(buffer_size);
-            let mut hash = Sha256::new();
+            let mut hash = compute_hash.then(Sha256::new);
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
                 if chunk.len() as u64 > expected_size - buffer.len() as u64 {
                     return Err(UploadError::Size);
                 }
-                crate::profile_block!("storage.small_upload_hash", hash.update(&chunk));
+                if let Some(hash) = &mut hash {
+                    crate::profile_block!("storage.small_upload_hash", hash.update(&chunk));
+                }
                 buffer.extend_from_slice(&chunk);
             }
             let size = buffer.len() as u64;
@@ -556,7 +671,8 @@ impl Storage {
             })
             .await
             .map_err(io::Error::other)??;
-            return Ok((hex::encode(hash.finalize()), size));
+            let digest = hash.map_or_else(String::new, |h| hex::encode(h.finalize()));
+            return Ok((digest, size));
         }
         // Reserve every in-flight/filling buffer up front. Under memory pressure
         // retain the single-buffer path rather than queueing for more memory.
@@ -567,7 +683,7 @@ impl Storage {
             let Ok(extra) = self
                 .upload_memory
                 .clone()
-                .try_acquire_many_owned(buffer_size.div_ceil(MEMORY_UNIT) as u32)
+                .try_acquire_many_owned(buffer_size.div_ceil(MEMORY_UNIT))
             else {
                 break;
             };
@@ -578,7 +694,7 @@ impl Storage {
             PendingUpload::new(self.store(private).clone(), path, options, memory).await?;
         let mut buffer = Vec::new();
         let mut size = 0_u64;
-        let mut hash = Sha256::new();
+        let mut hash = compute_hash.then(Sha256::new);
         let result = async {
             loop {
                 // Poll destination requests while waiting for verification to
@@ -600,7 +716,9 @@ impl Storage {
                 if size > expected_size {
                     return Err(UploadError::Size);
                 }
-                crate::profile_block!("storage.upload_hash", hash.update(&chunk));
+                if let Some(hash) = &mut hash {
+                    crate::profile_block!("storage.upload_hash", hash.update(&chunk));
+                }
                 let mut remaining = chunk.as_ref();
                 while !remaining.is_empty() {
                     if buffer.capacity() == 0 {
@@ -640,7 +758,8 @@ impl Storage {
             .await
             .map_err(io_error)?;
             pending.upload = None;
-            Ok((hex::encode(hash.finalize()), size))
+            let digest = hash.map_or_else(String::new, |h| hex::encode(h.finalize()));
+            Ok((digest, size))
         }
         .await;
         if result.is_err() {
@@ -683,11 +802,13 @@ impl Storage {
         let size = source.meta.size;
         // Stream through upload, not CopyObject (which is limited to 5 GiB).
         // upload derives metadata from the destination, never from staging.
-        self.upload(
+        self.upload_inner(
             target_private,
             target_key,
             source.into_stream().map_err(io_error),
             size,
+            false,
+            false,
         )
         .await
         .map(|_| ())
@@ -775,6 +896,20 @@ fn io_error(error: object_store::Error) -> io::Error {
     io::Error::new(kind, "Object storage operation failed")
 }
 
+fn map_upload_error(error: UploadError) -> ApiError {
+    match error {
+        UploadError::Size => ApiError::new(StatusCode::BAD_REQUEST, "File size mismatch"),
+        UploadError::TooLarge => ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Object exceeds storage size or MAX_UPLOAD_PART_MIB limit",
+        ),
+        UploadError::Busy => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Upload capacity exhausted")
+        }
+        UploadError::Io(_) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
+    }
+}
+
 #[derive(Debug)]
 enum UploadError {
     Size,
@@ -806,7 +941,7 @@ impl UploadError {
 struct PendingUpload {
     upload: Option<Box<dyn MultipartUpload>>,
     parts: FuturesUnordered<object_store::UploadPart>,
-    _memory: Option<OwnedSemaphorePermit>,
+    _memory: Option<UploadMemoryGuard>,
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure_all)]
@@ -815,7 +950,7 @@ impl PendingUpload {
         store: Arc<dyn ObjectStore>,
         path: Path,
         options: PutMultipartOptions,
-        memory: OwnedSemaphorePermit,
+        memory: UploadMemoryGuard,
     ) -> io::Result<Self> {
         let (tx, rx) = oneshot::channel();
         // Initiation must survive caller cancellation: once the server returns
@@ -909,6 +1044,7 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use tokio::io::AsyncReadExt;
+    use tokio::sync::Semaphore;
 
     #[tokio::test]
     #[ignore = "requires disposable S3: scripts/with-r2.sh cargo test -p snowstead-server storage_transport_disposable_s3 -- --ignored"]
@@ -1602,9 +1738,12 @@ mod tests {
     #[tokio::test]
     async fn overlapping_parts_preserve_order_and_respect_memory_budget() {
         for buffers in 1..=UPLOAD_BUFFERS {
+            let total_parts = buffers + 1;
             let store = Arc::new(ObservedStore::default());
             let observations = store.observations.clone();
-            let gates: Vec<_> = (0..5).map(|_| Arc::new(Semaphore::new(0))).collect();
+            let gates: Vec<_> = (0..total_parts)
+                .map(|_| Arc::new(Semaphore::new(0)))
+                .collect();
             *observations.part_gates.lock().unwrap() = gates.clone();
             let mut storage = Storage::from_stores(store, Arc::new(InMemory::new()));
             storage.configure_limits(&ResourceLimits {
@@ -1612,7 +1751,7 @@ mod tests {
                 ..Default::default()
             });
             storage.put(false, "object", b"old").await.unwrap();
-            let bytes: Vec<_> = (0..PART_SIZE * 4 + 17)
+            let bytes: Vec<_> = (0..PART_SIZE * buffers + 17)
                 .map(|i| (i / PART_SIZE) as u8)
                 .collect();
             let expected_hash = hex::encode(Sha256::digest(&bytes));
@@ -1648,7 +1787,7 @@ mod tests {
                 gate.add_permits(1);
             }
             assert_eq!(upload.await.unwrap().unwrap(), expected_hash);
-            let expected: Vec<_> = (0..PART_SIZE * 4 + 17)
+            let expected: Vec<_> = (0..PART_SIZE * buffers + 17)
                 .map(|i| (i / PART_SIZE) as u8)
                 .collect();
             assert_eq!(read(&storage, false, "object").await, expected);

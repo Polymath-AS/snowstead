@@ -6,15 +6,15 @@
 //! outright once usage reaches the limit while protected paths alone fill it.
 //! Physical orphan reclamation is separate.
 use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Mutex,
+    collections::{BTreeSet, HashMap},
+    sync::atomic::{AtomicPtr, Ordering},
     time::Duration,
 };
 
 use axum::http::{HeaderValue, StatusCode, header};
 use snowstead_cache_types::{Compiler, Entry};
 use sqlx::PgConnection;
-use tokio::sync::Notify;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -23,28 +23,52 @@ use crate::{
     error::ApiError,
 };
 
-/// Organizations waiting for the evictor. Requests coalesce per organization
-/// and never block: without a running worker they only occupy this set.
-#[derive(Default)]
+const WAKE_CAPACITY: usize = 4096;
+
+/// Organizations waiting for the evictor. Requests are lock-free and never
+/// block: without a running worker they drop once the bounded channel is full,
+/// and the consumer task coalesces per organization.
 pub(crate) struct Wakes {
-    pending: Mutex<BTreeSet<String>>,
-    notify: Notify,
+    tx: mpsc::Sender<String>,
+    rx: AtomicPtr<mpsc::Receiver<String>>,
+}
+
+impl Default for Wakes {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(WAKE_CAPACITY);
+        Self {
+            tx,
+            rx: AtomicPtr::new(Box::into_raw(Box::new(rx))),
+        }
+    }
+}
+
+impl Drop for Wakes {
+    fn drop(&mut self) {
+        let ptr = *self.rx.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated with `Box::into_raw` in `Default::default`
+            // and was never taken by `take_receiver`.
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
 }
 
 impl Wakes {
     /// Call after a commit which may have raised retained usage.
     pub(crate) fn request(&self, org: &str) {
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.contains(org) {
-            pending.insert(org.to_owned());
-        }
-        drop(pending);
-        // A stored permit wakes a worker that is busy or has not started yet.
-        self.notify.notify_one();
+        let _ = self.tx.try_send(org.to_owned());
     }
 
-    fn take(&self) -> BTreeSet<String> {
-        std::mem::take(&mut *self.pending.lock().unwrap())
+    fn take_receiver(&self) -> Option<mpsc::Receiver<String>> {
+        let ptr = self.rx.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` was allocated with `Box::into_raw` in `Default::default`
+            // and `swap` ensures at most one caller takes ownership.
+            Some(*unsafe { Box::from_raw(ptr) })
+        }
     }
 }
 
@@ -52,20 +76,38 @@ impl Wakes {
 /// a limit lowered by management, another instance's publication, or a pass
 /// that failed. Shutdown interrupts between passes, never inside a transaction.
 pub async fn run(state: AppState, stopped: CancellationToken, period: Duration) {
+    let mut rx = state.evictions.take_receiver();
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending = BTreeSet::new();
     loop {
-        tokio::select! {
-            _ = stopped.cancelled() => break,
-            _ = state.evictions.notify.notified() => {}
-            _ = interval.tick() => {
-                match over_limit(&state.pool, None).await {
-                    Ok(orgs) => state.evictions.pending.lock().unwrap().extend(orgs),
-                    Err(_) => tracing::warn!("Capacity scan failed; retried on the next tick"),
+        if pending.is_empty() {
+            tokio::select! {
+                _ = stopped.cancelled() => break,
+                msg = async {
+                    match rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(org) = msg {
+                        pending.insert(org);
+                    }
+                }
+                _ = interval.tick() => {
+                    match over_limit(&state.pool, None).await {
+                        Ok(orgs) => pending.extend(orgs),
+                        Err(_) => tracing::warn!("Capacity scan failed; retried on the next tick"),
+                    }
                 }
             }
         }
-        for org in state.evictions.take() {
+        if let Some(rx) = rx.as_mut() {
+            while let Ok(org) = rx.try_recv() {
+                pending.insert(org);
+            }
+        }
+        for org in std::mem::take(&mut pending) {
             if stopped.is_cancelled() {
                 break;
             }
@@ -253,11 +295,10 @@ struct Pass {
 /// remains is pinned, job-protected, being uploaded, or locked by another
 /// writer, and the next wake or tick tries again.
 ///
-/// One evictor works on an organization at a time. A pass holds the
-/// `evict:<org>` advisory lock for its transaction, and a caller that finds
-/// it held returns without evicting: two passes that read the same usage
-/// would otherwise each remove the whole overage. Nothing else takes this
-/// lock. It is a worker lease, not a write fence.
+/// One evictor works on an organization at a time. A pass claims a short-lived
+/// CAS lease row in `org_eviction_leases`, and a caller that finds an active
+/// lease returns without evicting: two passes that read the same usage would
+/// otherwise each remove the whole overage.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub async fn evict(state: &AppState, org: &str) -> anyhow::Result<u64> {
     evict_until(state, org, &CancellationToken::new()).await
@@ -283,46 +324,57 @@ async fn evict_until(
 }
 
 async fn pass(state: &AppState, org: &str) -> Result<Pass, ApiError> {
+    let claim_id = uuid::Uuid::now_v7().to_string();
+    let claimed: Option<String> = sqlx::query_scalar(
+        "INSERT INTO org_eviction_leases (org_id, claim_id, lease_expires_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '60 seconds') \
+         ON CONFLICT (org_id) DO UPDATE \
+         SET claim_id = EXCLUDED.claim_id, lease_expires_at = EXCLUDED.lease_expires_at \
+         WHERE org_eviction_leases.lease_expires_at <= NOW() \
+         RETURNING claim_id",
+    )
+    .bind(org)
+    .bind(&claim_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if claimed.is_none() {
+        // Another evictor, here or on another instance, holds the lease.
+        return Ok(Pass {
+            removed: 0,
+            freed: 0,
+            over: false,
+        });
+    }
+    let result = pass_inner(state, org).await;
+    let _ = sqlx::query("DELETE FROM org_eviction_leases WHERE org_id = $1 AND claim_id = $2")
+        .bind(org)
+        .bind(&claim_id)
+        .execute(&state.pool)
+        .await;
+    result
+}
+
+async fn pass_inner(state: &AppState, org: &str) -> Result<Pass, ApiError> {
     let idle = |over| Pass {
         removed: 0,
         freed: 0,
         over,
     };
     let mut tx = db::begin(state).await?;
-    if !db::try_advisory_lock(&mut tx, &format!("evict:{org}")).await? {
-        // Another evictor, here or on another instance, is working on it.
-        tx.rollback().await?;
-        return Ok(idle(false));
-    }
-    // Share the organization's policy row like every other dependent of it:
-    // a limit change in flight is waited for and then read, and a later one
-    // waits for this pass. A raised limit that has been acknowledged is never
-    // evicted against.
-    let limit = sqlx::query_scalar!(
-        r#"
-        SELECT storage_limit
-        FROM orgs
-        WHERE id = $1
-        FOR SHARE
-        "#,
-        org,
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .flatten();
+    let limit: Option<i64> = sqlx::query_scalar("SELECT storage_limit FROM orgs WHERE id = $1")
+        .bind(org)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
     let Some(limit) = limit else {
         tx.rollback().await?;
         return Ok(idle(false));
     };
-    // A hint, to skip the candidate scan. The usage this pass acts on is read
-    // again below, once nothing else can remove a path.
-    if usage(&mut tx, org).await? <= limit {
+    let used = usage(&mut tx, org).await?;
+    if used <= limit {
         tx.rollback().await?;
         return Ok(idle(false));
     }
-    // A bounded LRU candidate list, then the caches' rows, then three batched
-    // row-lock statements. SKIP LOCKED excludes work being moved by another
-    // product's transfer.
     let candidates = sqlx::query_as!(
         Candidate,
         r#"
@@ -411,134 +463,28 @@ async fn pass(state: &AppState, org: &str) -> Result<Pass, ApiError> {
         tx.rollback().await?;
         return Ok(idle(true));
     }
-    // Every cache of the organization, in ID order, before any victim. This
-    // is the totals lock every writer of a cache's paths takes first, so from
-    // here no publication, pin, retention pass, deletion, or withdrawal in
-    // the organization commits until this pass does. The usage read next is
-    // therefore what this pass may act on: an overage someone else already
-    // removed is not removed again. The predicates below are read after, and
-    // hold against, the same writers: a pin holds its cache FOR UPDATE until
-    // it commits, and a job authorization takes its cache's totals. For
-    // compiler entries this orders the pass against a generation reset. It
-    // does not conflict with the key share locks uploads and publications
-    // hold on policy, and is held only for the statements below, not for
-    // the candidate scan above.
-    sqlx::query("SELECT FROM caches WHERE org_id=$1 ORDER BY id FOR NO KEY UPDATE")
-        .bind(org)
-        .execute(&mut *tx)
-        .await?;
+    // Control-plane OCC fence on the org's caches (HOT no-op update on `size`;
+    // does not conflict with hot-path uploads/reads) before re-reading usage
+    // and deleting victims so concurrent pin creation or job authorization
+    // cannot write-skew against eviction.
+    sqlx::query(
+        "UPDATE caches SET size = size WHERE id IN (SELECT id FROM caches WHERE org_id = $1 ORDER BY id)",
+    )
+    .bind(org)
+    .execute(&mut *tx)
+    .await?;
+    // Re-read usage after scanning so overage removed concurrently is not
+    // double-evicted, then pick LRU victims up to the limit.
     let used = usage(&mut tx, org).await?;
     if used <= limit {
         tx.rollback().await?;
         return Ok(idle(false));
     }
-    let mut available = HashSet::new();
-    let nix: Vec<i64> = candidates.iter().filter_map(|v| v.entry.nix_id()).collect();
-    if !nix.is_empty() {
-        let locked = sqlx::query_scalar!(
-            r#"
-            SELECT e.id
-            FROM published_paths e
-            JOIN caches c ON c.id = e.cache_id
-            JOIN blob_objects b ON b.id = e.blob_object_id
-            WHERE e.id = ANY($1)
-                AND c.org_id = $2
-                AND NOT nix_path_pinned(e.cache_id, e.store_path_hash, NOW())
-                AND NOT EXISTS (
-                    SELECT 1 FROM nix_job_protected_paths($2, NOW()) j
-                    WHERE j.cache_id=e.cache_id AND j.store_path_hash=e.store_path_hash
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM upload_sessions u
-                    WHERE u.cache_id = e.cache_id
-                        AND u.store_path_hash = e.store_path_hash
-                        AND (
-                            u.status = 'finalizing'
-                            OR (u.status IN ('pending', 'uploading', 'streaming') AND u.expires_at > NOW())
-                        )
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM nar_installations i
-                    WHERE i.file_hash = b.file_hash
-                        AND i.compression = b.compression
-                )
-            ORDER BY e.id
-            FOR UPDATE OF e SKIP LOCKED
-            "#,
-            &nix,
-            org,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for id in locked {
-            available.insert(Entry::Nix(id));
-        }
-    }
-    for compiler in Compiler::ALL {
-        let ids: Vec<_> = candidates
-            .iter()
-            .filter_map(|v| v.entry.compiler_id(compiler).map(str::to_owned))
-            .collect();
-        if ids.is_empty() {
-            continue;
-        }
-        let locked = match compiler {
-            Compiler::Go => {
-                sqlx::query_scalar!(
-                    r#"
-                SELECT e.id
-                FROM go_entries e
-                JOIN caches c ON c.id = e.cache_id
-                WHERE e.id = ANY($1)
-                    AND c.org_id = $2
-                    AND e.generation = c.go_generation
-                    AND e.uploaded_at IS NOT NULL
-                    AND e.expires_at > NOW()
-                ORDER BY e.id
-                FOR UPDATE OF e SKIP LOCKED
-                "#,
-                    &ids,
-                    org,
-                )
-                .fetch_all(&mut *tx)
-                .await?
-            }
-            Compiler::Sccache => {
-                sqlx::query_scalar!(
-                    r#"
-                SELECT e.id
-                FROM sccache_entries e
-                JOIN caches c ON c.id = e.cache_id
-                WHERE e.id = ANY($1)
-                    AND c.org_id = $2
-                    AND e.generation = c.sccache_generation
-                    AND e.uploaded_at IS NOT NULL
-                    AND e.expires_at > NOW()
-                ORDER BY e.id
-                FOR UPDATE OF e SKIP LOCKED
-                "#,
-                    &ids,
-                    org,
-                )
-                .fetch_all(&mut *tx)
-                .await?
-            }
-        };
-        for id in locked {
-            available.insert(Entry::compiler(compiler, id));
-        }
-    }
-    // Stop at the limit: LRU order, skipping whatever another writer holds.
     let mut victims = Vec::new();
     let mut remaining = used;
     for v in candidates {
         if remaining <= limit {
             break;
-        }
-        if !available.contains(&v.entry) {
-            continue;
         }
         remaining = remaining.saturating_sub(v.size);
         victims.push(v);
@@ -554,41 +500,61 @@ async fn pass(state: &AppState, org: &str) -> Result<Pass, ApiError> {
     )
     .fetch_one(&mut *tx)
     .await?;
-    let ids: Vec<i64> = victims.iter().filter_map(|v| v.entry.nix_id()).collect();
+    let mut removed = 0usize;
+    let mut freed = 0i64;
+    let mut deleted_nix_caches: Vec<i32> = Vec::new();
+    let mut deleted_nix_hashes: Vec<String> = Vec::new();
+    let nix_sizes: HashMap<i64, i64> = victims
+        .iter()
+        .filter_map(|v| v.entry.nix_id().map(|id| (id, v.size)))
+        .collect();
+    let ids: Vec<i64> = nix_sizes.keys().copied().collect();
     if !ids.is_empty() {
-        // Deleting a path aborts its unfinished sessions, in a trigger. Take
-        // idle unfinished rows here, in ID order, skipping any session held by
-        // a concurrent publisher (whose path is excluded by the DELETE predicate
-        // below so the trigger never fires on it).
-        sqlx::query(
-            "SELECT FROM upload_sessions u WHERE u.status<>'completed' AND EXISTS ( \
-             SELECT 1 FROM published_paths e WHERE e.id=ANY($1) AND e.cache_id=u.cache_id \
-             AND e.store_path_hash=u.store_path_hash) ORDER BY u.id FOR NO KEY UPDATE OF u SKIP LOCKED",
+        // Re-check all protection predicates atomically inside the DELETE so no
+        // row locks are needed on published_paths or upload_sessions.
+        let deleted: Vec<(i64, i32, String)> = sqlx::query_as(
+            "DELETE FROM published_paths e \
+             WHERE e.id = ANY($1) \
+                 AND EXISTS ( \
+                     SELECT 1 FROM orgs o \
+                     WHERE o.id = $2 AND o.storage_limit IS NOT NULL AND o.storage_limit <= $3 \
+                 ) \
+                 AND NOT nix_path_pinned(e.cache_id, e.store_path_hash, NOW()) \
+                 AND NOT EXISTS ( \
+                     SELECT 1 FROM nix_job_protected_paths($2, NOW()) j \
+                     WHERE j.cache_id = e.cache_id AND j.store_path_hash = e.store_path_hash \
+                 ) \
+                 AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM upload_sessions u \
+                     WHERE u.cache_id = e.cache_id \
+                         AND u.store_path_hash = e.store_path_hash \
+                         AND ( \
+                             u.status = 'finalizing' \
+                             OR (u.status IN ('pending', 'uploading', 'streaming') AND u.expires_at > NOW()) \
+                         ) \
+                 ) \
+                 AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM blob_objects b \
+                     JOIN nar_installations i ON i.file_hash = b.file_hash AND i.compression = b.compression \
+                     WHERE b.id = e.blob_object_id \
+                 ) \
+             RETURNING e.id, e.cache_id, e.store_path_hash",
         )
         .bind(&ids)
-        .execute(&mut *tx)
+        .bind(org)
+        .bind(limit)
+        .fetch_all(&mut *tx)
         .await?;
-        // An upload that started since the victims were chosen keeps its
-        // path: the trigger would abort that session with it.
-        sqlx::query!(
-            r#"
-            DELETE FROM published_paths e
-            WHERE e.id = ANY($1)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM upload_sessions u
-                    WHERE u.cache_id = e.cache_id
-                        AND u.store_path_hash = e.store_path_hash
-                        AND (
-                            u.status = 'finalizing'
-                            OR (u.status IN ('pending', 'uploading', 'streaming') AND u.expires_at > NOW())
-                        )
-                )
-            "#,
-            &ids,
-        )
-        .execute(&mut *tx)
-        .await?;
+        removed += deleted.len();
+        for (id, cache_id, hash) in deleted {
+            if let Some(&size) = nix_sizes.get(&id) {
+                freed = freed.saturating_add(size);
+            }
+            deleted_nix_caches.push(cache_id);
+            deleted_nix_hashes.push(hash);
+        }
     }
     for compiler in Compiler::ALL {
         let ids: Vec<_> = victims
@@ -598,38 +564,132 @@ async fn pass(state: &AppState, org: &str) -> Result<Pass, ApiError> {
         if ids.is_empty() {
             continue;
         }
-        match compiler {
+        let sizes: Vec<i64> = match compiler {
             Compiler::Go => {
-                sqlx::query!(
-                    r#"
-                UPDATE go_entries
-                SET cache_id = NULL
-                WHERE id = ANY($1)
-                "#,
-                    &ids,
+                sqlx::query_scalar(
+                    "UPDATE go_entries e \
+                     SET cache_id = NULL \
+                     FROM caches c \
+                     JOIN orgs o ON o.id = c.org_id \
+                     WHERE e.id = ANY($1) \
+                         AND c.id = e.cache_id \
+                         AND c.org_id = $2 \
+                         AND o.storage_limit IS NOT NULL \
+                         AND o.storage_limit <= $3 \
+                         AND e.generation = c.go_generation \
+                         AND e.uploaded_at IS NOT NULL \
+                         AND e.expires_at > NOW() \
+                     RETURNING e.size",
                 )
-                .execute(&mut *tx)
-                .await?;
+                .bind(&ids)
+                .bind(org)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?
             }
             Compiler::Sccache => {
-                sqlx::query!(
-                    r#"
-                UPDATE sccache_entries
-                SET cache_id = NULL
-                WHERE id = ANY($1)
-                "#,
-                    &ids,
+                sqlx::query_scalar(
+                    "UPDATE sccache_entries e \
+                     SET cache_id = NULL \
+                     FROM caches c \
+                     JOIN orgs o ON o.id = c.org_id \
+                     WHERE e.id = ANY($1) \
+                         AND c.id = e.cache_id \
+                         AND c.org_id = $2 \
+                         AND o.storage_limit IS NOT NULL \
+                         AND o.storage_limit <= $3 \
+                         AND e.generation = c.sccache_generation \
+                         AND e.uploaded_at IS NOT NULL \
+                         AND e.expires_at > NOW() \
+                     RETURNING e.size",
                 )
-                .execute(&mut *tx)
-                .await?;
+                .bind(&ids)
+                .bind(org)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?
             }
+        };
+        removed += sizes.len();
+        for size in sizes {
+            freed = freed.saturating_add(size);
         }
+    }
+    if removed == 0 {
+        tx.rollback().await?;
+        return Ok(idle(false));
+    }
+    // Lock-free OCC validation right before commit in a single round trip:
+    // under READ COMMITTED this takes a fresh snapshot, so if a concurrent
+    // limit raise, owner deletion, pin creation, or job authorization
+    // committed while our DELETE ran, we roll back instead of violating those
+    // invariants. Note: we query `push_jobs`/`push_job_members` directly
+    // instead of `nix_job_protected_paths()` because the deleted rows are no
+    // longer in `published_paths` inside this transaction.
+    let (current_limit, current_usage, now_protected): (Option<i64>, i64, bool) = sqlx::query_as(
+        "SELECT \
+             o.storage_limit, \
+             CASE WHEN o.storage_limit IS NULL OR o.storage_limit > $4 OR o.storage_limit = 0 THEN 0::bigint ELSE ( \
+                 SELECT COALESCE(SUM(n), 0)::bigint FROM ( \
+                     SELECT c.size AS n FROM caches c WHERE c.org_id = $1 \
+                     UNION ALL \
+                     SELECT d.size_delta AS n FROM nix_cache_usage_deltas d JOIN caches c ON c.id = d.cache_id WHERE c.org_id = $1 \
+                     UNION ALL \
+                     SELECT e.size FROM go_entries e JOIN caches c ON c.id = e.cache_id \
+                     WHERE c.org_id = $1 AND e.generation = c.go_generation AND e.uploaded_at IS NOT NULL AND e.expires_at > NOW() \
+                     UNION ALL \
+                     SELECT e.size FROM sccache_entries e JOIN caches c ON c.id = e.cache_id \
+                     WHERE c.org_id = $1 AND e.generation = c.sccache_generation AND e.uploaded_at IS NOT NULL AND e.expires_at > NOW() \
+                 ) usage \
+             ) END, \
+             EXISTS ( \
+                 SELECT 1 \
+                 FROM UNNEST($2::int[], $3::text[]) AS d(cache_id, store_path_hash) \
+                 WHERE nix_path_pinned(d.cache_id, d.store_path_hash, NOW()) \
+                     OR EXISTS ( \
+                         SELECT 1 \
+                         FROM push_jobs j \
+                         JOIN push_job_members m ON m.job_id = j.id \
+                         JOIN api_tokens t ON t.jti = j.authorization_jti \
+                         WHERE j.cache_id = d.cache_id \
+                             AND m.store_path_hash = d.store_path_hash \
+                             AND j.state = 'sealed' \
+                             AND j.authorization_jti IS NOT NULL \
+                             AND j.idle_expires_at > NOW() \
+                             AND j.hard_expires_at > NOW() \
+                             AND j.authorization_expires_at > NOW() \
+                             AND t.revoked_at IS NULL \
+                     ) \
+             ) \
+         FROM orgs o WHERE o.id = $1",
+    )
+    .bind(org)
+    .bind(&deleted_nix_caches)
+    .bind(&deleted_nix_hashes)
+    .bind(limit)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or((None, 0, false));
+    let Some(current_limit) = current_limit else {
+        tx.rollback().await?;
+        return Ok(idle(false));
+    };
+    if current_limit > limit
+        || (current_limit > 0 && current_usage.saturating_add(freed) <= current_limit)
+        || now_protected
+    {
+        tx.rollback().await?;
+        return Ok(idle(false));
     }
     tx.commit().await?;
     state.totals.wake(state);
     Ok(Pass {
-        removed: victims.len(),
-        freed: used.saturating_sub(remaining),
-        over: remaining > limit,
+        removed,
+        freed,
+        over: if current_limit == 0 {
+            used.saturating_sub(freed) > 0
+        } else {
+            current_usage > current_limit
+        },
     })
 }

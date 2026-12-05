@@ -1,5 +1,4 @@
-//! Every mutation here holds its cache row FOR UPDATE, which orders it against
-//! uploads, publications, eviction, and retention in that cache.
+//! Cache policy, pin, path, and withdrawal management (lock-free MVCC writes).
 //! SQL withdraws metadata atomically; narinfo is rendered from it and owns no object.
 //! Shared NARs belong to GC, never to cache/path withdrawal.
 use crate::db::Transaction;
@@ -205,34 +204,18 @@ async fn load_cache(
         label = "management_policy.pool_begin"
     )
     .await?;
-    // Every mutation holds its cache's row exclusively until it commits.
-    // Uploads, publications, and compiler transfers hold the same row FOR KEY
-    // SHARE, and eviction and retention take it for the path totals, so each
-    // of them runs wholly before or after this transaction. It waits for them
-    // up to the lock timeout. Reporting uses a repeatable-read replica
-    // snapshot instead of blocking writers.
-    let cache = sqlx::query!(
-        r#"
-        SELECT
-            c.id,
-            c.is_public,
-            o.slug,
-            o.moving_from
-        FROM caches c
-        JOIN orgs o ON o.id = c.org_id
-        WHERE c.org_id = $1
-            AND c.name = $2
-        FOR UPDATE OF c
-        "#,
-        org,
-        name
+    let (id, public, slug, moving_from): (i32, bool, String, Option<String>) = sqlx::query_as(
+        "SELECT c.id, c.is_public, o.slug, o.moving_from \
+         FROM caches c \
+         JOIN orgs o ON o.id = c.org_id \
+         WHERE c.org_id = $1 AND c.name = $2",
     )
+    .bind(org)
+    .bind(name)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(missing)?;
-    let id = cache.id;
-    let public = cache.is_public;
-    let metadata = MetadataTarget::new(public, &cache.slug, cache.moving_from.as_deref(), name);
+    let metadata = MetadataTarget::new(public, &slug, moving_from.as_deref(), name);
     Ok(FencedCache {
         tx,
         id,
@@ -345,6 +328,12 @@ async fn create_pin(
     let input = body(request).await?;
     let FencedCache { mut tx, id, .. } = load_cache(&state, org, &path.cache, false).await?;
     protocol(&mut tx, id, Protocol::Nix).await?;
+    // Control-plane OCC fence against concurrent capacity eviction (HOT no-op
+    // update on `size`; does not conflict with hot-path uploads/reads).
+    sqlx::query("UPDATE caches SET size = size WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     let response = put_pin(&mut tx, id, input).await?;
     tx.commit().await?;
     Ok(response)
@@ -382,36 +371,82 @@ async fn reset_compiler_generation(
     tx: &mut Transaction,
     id: i32,
     compiler: Compiler,
-) -> Result<(), ApiError> {
+) -> Result<Option<String>, ApiError> {
     let generation = uuid::Uuid::now_v7().to_string();
-    match compiler {
+    let sql = match compiler {
         Compiler::Go => {
-            sqlx::query!(
-                r#"
-                        UPDATE caches
-                        SET go_generation = $2
-                        WHERE id = $1
-                        "#,
-                id,
-                generation
-            )
-            .execute(&mut **tx)
-            .await?;
+            "UPDATE caches c \
+             SET go_generation = $2 \
+             FROM (SELECT id, go_generation AS old_generation FROM caches WHERE id = $1) old \
+             WHERE c.id = old.id \
+             RETURNING old.old_generation"
         }
         Compiler::Sccache => {
-            sqlx::query!(
-                r#"
-                        UPDATE caches
-                        SET sccache_generation = $2
-                        WHERE id = $1
-                        "#,
-                id,
-                generation
-            )
-            .execute(&mut **tx)
-            .await?;
+            "UPDATE caches c \
+             SET sccache_generation = $2 \
+             FROM (SELECT id, sccache_generation AS old_generation FROM caches WHERE id = $1) old \
+             WHERE c.id = old.id \
+             RETURNING old.old_generation"
         }
-    }
+    };
+    let old_generation: Option<String> = sqlx::query_scalar(sql)
+        .bind(id)
+        .bind(&generation)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(old_generation)
+}
+
+/// Lock-free Dekker fence complement to `artifacts::commit_upload`: after the
+/// generation bump commits, sweep any entry in the cleared generation that
+/// committed concurrently with the reset trigger and was not yet logged.
+async fn sweep_cleared_generation_evictions(
+    pool: &sqlx::PgPool,
+    org: &str,
+    cache_id: i32,
+    cache_name: &str,
+    compiler: Compiler,
+    old_generation: &str,
+) -> Result<(), sqlx::Error> {
+    let sql = match compiler {
+        Compiler::Go => {
+            "INSERT INTO eviction_logs (org_id, cache_id, cache, product, key, size, last_accessed_at, reason) \
+             SELECT $1, $2, $3, 'go', e.action, e.size, e.last_accessed_at, 'clear' \
+             FROM go_entries e \
+             WHERE e.cache_id = $2 \
+                 AND e.generation = $4 \
+                 AND e.uploaded_at IS NOT NULL \
+                 AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM eviction_logs l \
+                     WHERE l.cache_id = $2 \
+                         AND l.product = 'go' \
+                         AND l.key = e.action \
+                 )"
+        }
+        Compiler::Sccache => {
+            "INSERT INTO eviction_logs (org_id, cache_id, cache, product, key, size, last_accessed_at, reason) \
+             SELECT $1, $2, $3, 'sccache', e.action, e.size, e.last_accessed_at, 'clear' \
+             FROM sccache_entries e \
+             WHERE e.cache_id = $2 \
+                 AND e.generation = $4 \
+                 AND e.uploaded_at IS NOT NULL \
+                 AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM eviction_logs l \
+                     WHERE l.cache_id = $2 \
+                         AND l.product = 'sccache' \
+                         AND l.key = e.action \
+                 )"
+        }
+    };
+    sqlx::query(sql)
+        .bind(org)
+        .bind(cache_id)
+        .bind(cache_name)
+        .bind(old_generation)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -434,7 +469,22 @@ async fn compiler_stats(
         protocol(&mut tx, id, compiler.protocol()).await?;
     }
     if reset {
-        reset_compiler_generation(&mut tx, id, compiler).await?;
+        let old_generation = reset_compiler_generation(&mut tx, id, compiler).await?;
+        tx.commit().await?;
+        if let Some(old_generation) = old_generation {
+            sweep_cleared_generation_evictions(
+                &state.pool,
+                org,
+                id,
+                &name,
+                compiler,
+                &old_generation,
+            )
+            .await?;
+        }
+        return Ok(ok(
+            json!({"entries":0,"size":0,"lastAddedAt":serde_json::Value::Null,"retentionDays":7}),
+        ));
     }
     struct Stats {
         entries: i64,
@@ -608,6 +658,24 @@ async fn evict_cache(
     withdraw_cache(state, context, path.cache, false).await
 }
 
+fn retryable_delete_race(err: &sqlx::Error) -> bool {
+    matches!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23503" | "40P01")
+    )
+}
+
+fn delete_busy() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Cache has concurrent writes; retry deletion",
+    )
+    .header(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("1"),
+    )
+}
+
 // Cache deletion and eviction share the same ordered withdrawal. Deletion
 // preserves compiler cleanup records for GC and additionally removes the cache.
 async fn withdraw_cache(
@@ -618,12 +686,31 @@ async fn withdraw_cache(
 ) -> Result<Response, ApiError> {
     let org = context_org(&context);
     valid_cache(&name)?;
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_ATTEMPTS {
+        match withdraw_cache_once(&state, org, &name, delete).await {
+            Ok(response) => return Ok(response),
+            Err(err) if delete && err.status == StatusCode::SERVICE_UNAVAILABLE && attempt + 1 < MAX_ATTEMPTS => {
+                tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(delete_busy())
+}
+
+async fn withdraw_cache_once(
+    state: &AppState,
+    org: &str,
+    name: &str,
+    delete: bool,
+) -> Result<Response, ApiError> {
     let FencedCache {
         mut tx,
         id,
         public,
         metadata,
-    } = load_cache(&state, org, &name, false).await?;
+    } = load_cache(state, org, name, false).await?;
     if !delete {
         sqlx::query!(
             r#"
@@ -663,10 +750,7 @@ async fn withdraw_cache(
         // upload whose staged bytes a publication attempt is copying must
         // keep its session until that attempt resolves. Session IDs standing
         // in for an uninitialized upload and completed outcomes are not
-        // multipart uploads that this withdrawal may abort. This runs after
-        // the statement above has locked every session of the cache: an
-        // upload adopted just before it is read here, and none can be adopted
-        // or leased afterwards. The set queued is exactly the set deleted.
+        // multipart uploads that this withdrawal may abort.
         const OPEN: &str = "u.cache_id = $1 AND starts_with(u.r2_upload_key, 'staging/') \
             AND u.r2_upload_id IS NOT NULL AND u.r2_upload_id <> u.id AND u.status <> 'completed'";
         let pinned: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -697,7 +781,8 @@ async fn withdraw_cache(
     let nix = sqlx::query("DELETE FROM published_paths WHERE cache_id = $1")
         .bind(id)
         .execute(&mut *tx)
-        .await?
+        .await
+        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?
         .rows_affected();
     let mut removed = json!({(Protocol::Nix.as_str()): nix});
     for compiler in Compiler::ALL {
@@ -745,7 +830,8 @@ async fn withdraw_cache(
             id
         )
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?;
         sqlx::query!(
             r#"
                     DELETE FROM upload_sessions
@@ -754,7 +840,8 @@ async fn withdraw_cache(
             id
         )
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?;
         sqlx::query!(
             r#"
                     DELETE FROM caches
@@ -765,18 +852,19 @@ async fn withdraw_cache(
             org
         )
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?;
         ok(json!({"deleted":true,"name":name,"paths":nix}))
     } else {
         ok(json!({"evicted":true,"name":name,"removed":removed,"pinsDeleted":pins}))
     };
     tx.commit().await?;
     if !delete {
-        state.totals.wake(&state);
+        state.totals.wake(state);
     }
     if delete && public {
         for path in &metadata.paths {
-            crate::cdn::schedule_cache(&state, path).await?;
+            crate::cdn::schedule_cache(state, path).await?;
         }
     }
     Ok(response)

@@ -3,12 +3,15 @@
 //! SQL withdrawal records exact keys in a durable cleanup queue. Storage I/O
 //! never holds a transaction. Uploads that predate staging are not handled
 //! here: the deploy check refuses to start while any remain.
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream};
 use snowstead_cache_types::Compiler;
 use sqlx::{PgPool, Postgres, Transaction};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{AppState, auth::JWT_CLOCK_SKEW_SECONDS, lifecycle::UploadStatus};
@@ -32,7 +35,24 @@ const BUSY: Duration = Duration::from_secs(1);
 // Retain revocations beyond the verifier's entire acceptance window, with
 // a small margin for clock/precision differences between SQL and the server.
 const TOKEN_EXPIRY_MARGIN_SECONDS: i64 = 5;
-static RUNNING: Mutex<()> = Mutex::const_new(());
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct RunGuard;
+
+impl RunGuard {
+    fn try_acquire() -> Option<Self> {
+        RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
 
 /// Explicit state of an `object_cleanup` scan pass.
 #[derive(Default)]
@@ -145,7 +165,7 @@ pub(crate) async fn run(state: &AppState) -> anyhow::Result<Counts> {
 }
 
 async fn run_bounded(state: &AppState, session_pages: usize) -> anyhow::Result<Counts> {
-    let Ok(_running) = RUNNING.try_lock() else {
+    let Some(_running) = RunGuard::try_acquire() else {
         return Ok(Counts::default());
     };
     let mut counts = Counts::default();
@@ -268,29 +288,19 @@ fn record(count: &mut u64, failures: &mut u64, stage: &'static str, result: anyh
 }
 
 /// Fold committed `nix_cache_usage_deltas` rows into `caches(path_count, size)`
-/// in a single non-blocking SQL statement. Skips any `caches` row currently
-/// held by eviction, retention, or management (`FOR NO KEY UPDATE SKIP LOCKED`),
-/// so background compaction never queues behind or delays request writers.
+/// in a single lock-free SQL statement. Each delta row is deleted at most once
+/// and its signed deltas are added atomically to `caches`.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) async fn compact_cache_totals(pool: &PgPool) -> anyhow::Result<u64> {
     const DELTA_BATCH: i64 = 10_000;
     let mut total_folded = 0u64;
     for _ in 0..BATCHES {
         let folded: i64 = sqlx::query_scalar(
-            "WITH unlocked AS ( \
-                 SELECT id \
-                 FROM caches \
-                 WHERE id IN (SELECT DISTINCT cache_id FROM nix_cache_usage_deltas) \
-                 ORDER BY id \
-                 FOR NO KEY UPDATE SKIP LOCKED \
-             ), \
-             batch AS ( \
+            "WITH batch AS ( \
                  SELECT d.id \
                  FROM nix_cache_usage_deltas d \
-                 JOIN unlocked u ON u.id = d.cache_id \
                  ORDER BY d.id \
                  LIMIT $1 \
-                 FOR UPDATE OF d SKIP LOCKED \
              ), \
              folded AS ( \
                  DELETE FROM nix_cache_usage_deltas d \
@@ -349,16 +359,6 @@ async fn begin_patient(pool: &PgPool) -> anyhow::Result<Transaction<'static, Pos
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
-async fn lock(tx: &mut Transaction<'_, Postgres>, key: &str) -> anyhow::Result<()> {
-    crate::profile_future!(
-        crate::db::advisory_lock(tx, key),
-        label = "maintenance.advisory_lock_wait"
-    )
-    .await?;
-    Ok(())
-}
-
-#[cfg_attr(feature = "profiling", hotpath::measure)]
 #[cfg_attr(
     feature = "observability",
     tracing::instrument(
@@ -384,69 +384,54 @@ async fn expire_rows(pool: &PgPool, table: &'static str) -> anyhow::Result<u64> 
 async fn expire_row_batch(pool: &PgPool, table: &'static str) -> anyhow::Result<u64> {
     let result = match table {
         "api_tokens" => {
-            sqlx::query!(
-                r#"
-                DELETE FROM api_tokens
-                WHERE jti IN (
-                    SELECT jti
-                    FROM api_tokens
-                    WHERE expires_at < now() - $1 * INTERVAL '1 second'
-                    ORDER BY jti
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                )
-                "#,
-                (JWT_CLOCK_SKEW_SECONDS + TOKEN_EXPIRY_MARGIN_SECONDS) as f64,
-                BATCH
+            sqlx::query(
+                "DELETE FROM api_tokens \
+                 WHERE jti IN ( \
+                     SELECT jti \
+                     FROM api_tokens \
+                     WHERE expires_at < now() - $1 * INTERVAL '1 second' \
+                     ORDER BY jti \
+                     LIMIT $2 \
+                 )",
             )
+            .bind((JWT_CLOCK_SKEW_SECONDS + TOKEN_EXPIRY_MARGIN_SECONDS) as f64)
+            .bind(BATCH)
             .execute(pool)
             .await?
         }
         "audit_logs" => {
-            sqlx::query!(
-                r#"
-                DELETE FROM audit_logs
-                WHERE id IN (
-                    SELECT id
-                    FROM audit_logs
-                    WHERE timestamp < now() - INTERVAL '30 days'
-                    ORDER BY id
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                )
-                "#,
-                BATCH
+            sqlx::query(
+                "DELETE FROM audit_logs \
+                 WHERE id IN ( \
+                     SELECT id \
+                     FROM audit_logs \
+                     WHERE timestamp < now() - INTERVAL '30 days' \
+                     ORDER BY id \
+                     LIMIT $1 \
+                 )",
             )
+            .bind(BATCH)
             .execute(pool)
             .await?
         }
         "eviction_logs" => {
-            sqlx::query!(
-                r#"
-                DELETE FROM eviction_logs
-                WHERE id IN (
-                    SELECT id
-                    FROM eviction_logs
-                    WHERE evicted_at < now() - INTERVAL '30 days'
-                    ORDER BY id
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                )
-                "#,
-                BATCH
+            sqlx::query(
+                "DELETE FROM eviction_logs \
+                 WHERE id IN ( \
+                     SELECT id \
+                     FROM eviction_logs \
+                     WHERE evicted_at < now() - INTERVAL '30 days' \
+                     ORDER BY id \
+                     LIMIT $1 \
+                 )",
             )
+            .bind(BATCH)
             .execute(pool)
             .await?
         }
         _ => unreachable!("fixed maintenance table"),
     };
     Ok(result.rows_affected())
-}
-
-struct CompilerEntry {
-    id: String,
-    org_id: Option<String>,
-    cache_id: Option<i32>,
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -459,148 +444,99 @@ struct CompilerEntry {
     )
 )]
 async fn compiler_entries(state: &AppState, compiler: Compiler) -> anyhow::Result<u64> {
-    let candidates = match compiler {
+    let candidates: Vec<String> = match compiler {
         Compiler::Go => {
-            sqlx::query_as!(
-                CompilerEntry,
-                r#"
-                SELECT
-                    e.id,
-                    c.org_id,
-                    e.cache_id
-                FROM go_entries e
-                LEFT JOIN caches c ON c.id = e.cache_id
-                WHERE e.expires_at <= now()
-                    OR e.cache_id IS NULL
-                    OR e.generation <> c.go_generation
-                ORDER BY e.expires_at, e.id
-                LIMIT $1
-                "#,
-                BATCH
+            sqlx::query_scalar(
+                "SELECT e.id \
+                 FROM go_entries e \
+                 LEFT JOIN caches c ON c.id = e.cache_id \
+                 WHERE e.expires_at <= now() \
+                     OR e.cache_id IS NULL \
+                     OR e.generation <> c.go_generation \
+                 ORDER BY e.expires_at, e.id \
+                 LIMIT $1",
             )
+            .bind(BATCH)
             .fetch_all(&state.pool)
             .await?
         }
         Compiler::Sccache => {
-            sqlx::query_as!(
-                CompilerEntry,
-                r#"
-                SELECT
-                    e.id,
-                    c.org_id,
-                    e.cache_id
-                FROM sccache_entries e
-                LEFT JOIN caches c ON c.id = e.cache_id
-                WHERE e.expires_at <= now()
-                    OR e.cache_id IS NULL
-                    OR e.generation <> c.sccache_generation
-                ORDER BY e.expires_at, e.id
-                LIMIT $1
-                "#,
-                BATCH
+            sqlx::query_scalar(
+                "SELECT e.id \
+                 FROM sccache_entries e \
+                 LEFT JOIN caches c ON c.id = e.cache_id \
+                 WHERE e.expires_at <= now() \
+                     OR e.cache_id IS NULL \
+                     OR e.generation <> c.sccache_generation \
+                 ORDER BY e.expires_at, e.id \
+                 LIMIT $1",
             )
+            .bind(BATCH)
             .fetch_all(&state.pool)
             .await?
         }
     };
     let mut count = 0;
     let mut failed = false;
-    for CompilerEntry {
-        id,
-        org_id: org,
-        cache_id: cache,
-    } in candidates
-    {
+    for id in candidates {
         let result: anyhow::Result<bool> = async {
             let mut tx = begin_patient(&state.pool).await?;
-            if org.is_some() {
-                // Hold the generation the predicate below compares against.
-                // A reset takes this row FOR UPDATE.
-                sqlx::query!(
-                    r#"
-                    SELECT id
-                    FROM caches
-                    WHERE id = $1
-                    FOR KEY SHARE
-                    "#,
-                    cache
-                )
-                .fetch_all(&mut *tx)
-                .await?;
-            }
-            let key = match compiler {
+            let deleted: i64 = match compiler {
                 Compiler::Go => {
-                    sqlx::query_scalar!(
-                        r#"
-                        SELECT e.r2_key
-                        FROM go_entries e
-                        LEFT JOIN caches c ON c.id = e.cache_id
-                        WHERE e.id = $1
-                            AND (
-                                e.expires_at <= now()
-                                OR e.cache_id IS NULL
-                                OR e.generation <> c.go_generation
-                            )
-                        FOR UPDATE OF e SKIP LOCKED
-                        "#,
-                        &id
+                    sqlx::query_scalar(
+                        "WITH gone AS ( \
+                             DELETE FROM go_entries e \
+                             WHERE e.id = $1 \
+                                 AND ( \
+                                     e.expires_at <= now() \
+                                     OR e.cache_id IS NULL \
+                                     OR EXISTS ( \
+                                         SELECT 1 FROM caches c \
+                                         WHERE c.id = e.cache_id AND e.generation <> c.go_generation \
+                                     ) \
+                                 ) \
+                             RETURNING e.r2_key \
+                         ), \
+                         queued AS ( \
+                             INSERT INTO object_cleanup(is_private, key) \
+                             SELECT TRUE, r2_key FROM gone \
+                             ON CONFLICT DO NOTHING \
+                         ) \
+                         SELECT count(*)::bigint FROM gone",
                     )
-                    .fetch_optional(&mut *tx)
+                    .bind(&id)
+                    .fetch_one(&mut *tx)
                     .await?
                 }
                 Compiler::Sccache => {
-                    sqlx::query_scalar!(
-                        r#"
-                        SELECT e.r2_key
-                        FROM sccache_entries e
-                        LEFT JOIN caches c ON c.id = e.cache_id
-                        WHERE e.id = $1
-                            AND (
-                                e.expires_at <= now()
-                                OR e.cache_id IS NULL
-                                OR e.generation <> c.sccache_generation
-                            )
-                        FOR UPDATE OF e SKIP LOCKED
-                        "#,
-                        &id
+                    sqlx::query_scalar(
+                        "WITH gone AS ( \
+                             DELETE FROM sccache_entries e \
+                             WHERE e.id = $1 \
+                                 AND ( \
+                                     e.expires_at <= now() \
+                                     OR e.cache_id IS NULL \
+                                     OR EXISTS ( \
+                                         SELECT 1 FROM caches c \
+                                         WHERE c.id = e.cache_id AND e.generation <> c.sccache_generation \
+                                     ) \
+                                 ) \
+                             RETURNING e.r2_key \
+                         ), \
+                         queued AS ( \
+                             INSERT INTO object_cleanup(is_private, key) \
+                             SELECT TRUE, r2_key FROM gone \
+                             ON CONFLICT DO NOTHING \
+                         ) \
+                         SELECT count(*)::bigint FROM gone",
                     )
-                    .fetch_optional(&mut *tx)
-                    .await?
-                }
-            };
-            let Some(key) = key else { return Ok(false) };
-            sqlx::query(
-                "INSERT INTO object_cleanup(is_private,key) VALUES(TRUE,$1) ON CONFLICT DO NOTHING",
-            )
-            .bind(&key)
-            .execute(&mut *tx)
-            .await?;
-            match compiler {
-                Compiler::Go => {
-                    sqlx::query!(
-                        r#"
-                        DELETE FROM go_entries
-                        WHERE id = $1
-                        "#,
-                        &id
-                    )
-                    .execute(&mut *tx)
-                    .await?
-                }
-                Compiler::Sccache => {
-                    sqlx::query!(
-                        r#"
-                        DELETE FROM sccache_entries
-                        WHERE id = $1
-                        "#,
-                        &id
-                    )
-                    .execute(&mut *tx)
+                    .bind(&id)
+                    .fetch_one(&mut *tx)
                     .await?
                 }
             };
             tx.commit().await?;
-            Ok(true)
+            Ok(deleted > 0)
         }
         .await;
         match result {
@@ -870,9 +806,6 @@ async fn sessions(state: &AppState, pages: usize) -> anyhow::Result<u64> {
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 async fn expire_session(state: &AppState, id: &str) -> anyhow::Result<bool> {
     let mut tx = begin_patient(&state.pool).await?;
-    // Candidate allocation takes the same upload lock before it leases this
-    // session's staged bytes, so the lease check below cannot go stale.
-    lock(&mut tx, &format!("upload:{id}")).await?;
     let session = sqlx::query_as::<_, Session>(
         "SELECT u.id, u.status, u.r2_upload_key, u.r2_upload_id
         FROM upload_sessions u
@@ -883,8 +816,7 @@ async fn expire_session(state: &AppState, id: &str) -> anyhow::Result<bool> {
                 FROM nar_installations i
                 WHERE i.source_key = u.r2_upload_key
                     OR starts_with(i.source_key, 'staging/' || u.id || '/')
-            )
-        FOR UPDATE OF u NOWAIT",
+            )",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -918,10 +850,24 @@ async fn expire_session(state: &AppState, id: &str) -> anyhow::Result<bool> {
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM upload_sessions u \
+         WHERE u.id = $1 \
+             AND u.expires_at <= now() \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM nar_installations i \
+                 WHERE i.source_key = u.r2_upload_key \
+                     OR starts_with(i.source_key, 'staging/' || u.id || '/') \
+             )",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -992,30 +938,17 @@ async fn retention(state: &AppState) -> anyhow::Result<u64> {
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 async fn retention_batch(state: &AppState, cache: i32, org: &str) -> anyhow::Result<u64> {
     let mut tx = begin_patient(&state.pool).await?;
-    // The cache row, for its path totals: this pass reads its retention
-    // policy and deletes its paths. Publication, eviction, pins, and
-    // withdrawal in this cache each run wholly before or after it. Uploads
-    // in flight hold the row FOR KEY SHARE, which this does not wait for.
-    let metadata = sqlx::query!(
-        r#"
-        SELECT
-            c.is_public,
-            o.slug,
-            o.moving_from,
-            c.name
-        FROM caches c
-        JOIN orgs o ON o.id = c.org_id
-        WHERE c.id = $1
-            AND c.org_id = $2
-            AND c.retention_days IS NOT NULL
-        FOR NO KEY UPDATE OF c
-        "#,
-        cache,
-        org
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM caches c \
+             WHERE c.id = $1 AND c.org_id = $2 AND c.retention_days IS NOT NULL \
+         )",
     )
-    .fetch_optional(&mut *tx)
+    .bind(cache)
+    .bind(org)
+    .fetch_one(&mut *tx)
     .await?;
-    if metadata.is_none() {
+    if !eligible {
         return Ok(0);
     }
     sqlx::query!(
@@ -1088,11 +1021,9 @@ const UNREFERENCED: &str = "NOT EXISTS (SELECT 1 FROM published_paths p WHERE p.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 async fn blob_batch(state: &AppState) -> anyhow::Result<u64> {
     let mut tx = begin(&state.pool).await?;
-    // Publication takes these row locks to adopt a blob, so skipping locked
-    // rows never waits and never collects a blob that is being adopted.
     let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT b.id FROM blob_objects b WHERE {UNREFERENCED} \
-         ORDER BY b.id LIMIT $1 FOR UPDATE OF b SKIP LOCKED"
+         ORDER BY b.id LIMIT $1"
     )))
     .bind(BATCH)
     .fetch_all(&mut *tx)
@@ -1181,7 +1112,7 @@ async fn expire_installations(state: &AppState) -> anyhow::Result<u64> {
                         OR u.status NOT IN ('finalizing','completed') OR u.expires_at<=NOW()))
                     OR c.id IS NULL
                 )
-                ORDER BY i.key LIMIT $1 FOR UPDATE OF i SKIP LOCKED
+                ORDER BY i.key LIMIT $1
             ) RETURNING key,is_private
         ) INSERT INTO object_cleanup(is_private,key)
         SELECT is_private,key FROM retired ON CONFLICT DO NOTHING
@@ -1341,7 +1272,7 @@ mod tests {
     use crate::{config::Config, storage::Storage};
 
     // Independent test databases still share the process-wide sweep admission.
-    static RUN_TESTS: Mutex<()> = Mutex::const_new(());
+    static RUN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn request(app: &Router, method: &str, path: &str, token: &str) -> StatusCode {
         app.clone()
@@ -2140,22 +2071,27 @@ mod tests {
         let idle = blob(&state, "idle").await;
         let adopted = blob(&state, "adopted").await;
         blob(&state, "free").await;
-        // Publication locks the blob rows it adopts until it commits.
-        let mut publication = state.pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM blob_objects WHERE id=ANY($1) FOR UPDATE")
-            .bind(vec![idle, adopted])
-            .fetch_all(&mut *publication)
-            .await
-            .unwrap();
-        // Collection neither waits for those rows nor fails on them.
+        // A blob with an active installation reservation is kept until the
+        // reservation clears or it is published.
+        sqlx::query(
+            "INSERT INTO nar_installations(key,operation_id,source_key,file_hash,compression,is_private,file_size) \
+             VALUES('inst-idle','op1','staging/op1/src','idle','zstd',false,4), \
+                   ('inst-adopted','op2','staging/op2/src','adopted','zstd',false,4)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
         assert_eq!(blob_batch(&state).await.unwrap(), 1);
         assert_eq!(blob_ids(&state).await, [idle, adopted]);
         sqlx::query("INSERT INTO published_paths(cache_id,store_path_hash,store_path,nar_hash,nar_size,blob_object_id)
             VALUES($1,'adopted','/nix/store/adopted','sha256:test',4,$2)")
-            .bind(cache).bind(adopted).execute(&mut *publication).await.unwrap();
+            .bind(cache).bind(adopted).execute(&state.pool).await.unwrap();
         assert_eq!(blob_batch(&state).await.unwrap(), 0);
-        publication.commit().await.unwrap();
-        // Once unlocked, the still unreferenced blob goes and the adopted one stays.
+        sqlx::query("DELETE FROM nar_installations")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        // Once reservations clear, the still unreferenced blob goes and the adopted one stays.
         assert_eq!(blob_batch(&state).await.unwrap(), 1);
         assert_eq!(blob_ids(&state).await, [adopted]);
         let queued: Vec<(bool, String)> =
