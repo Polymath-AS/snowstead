@@ -69,11 +69,7 @@ impl Verifier {
                 let dctx = PooledDCtx::acquire().ok_or(VerifyError::OutOfMemory)?;
                 // Match stock Nix and Sink's largest supported long-distance window (128 MiB).
                 if zstd_ffi::is_error(unsafe {
-                    zstd_ffi::ZSTD_DCtx_setParameter(
-                        dctx.as_ptr(),
-                        zstd_ffi::D_WINDOW_LOG_MAX,
-                        27,
-                    )
+                    zstd_ffi::ZSTD_DCtx_setParameter(dctx.as_ptr(), zstd_ffi::D_WINDOW_LOG_MAX, 27)
                 }) {
                     return Err(VerifyError::Zstd);
                 }

@@ -383,7 +383,8 @@ pub async fn render<'a>(
         cache_path,
         is_private,
         nar,
-        key.as_ref().map(|(name, key)| (name.as_str(), key.as_ref())),
+        key.as_ref()
+            .map(|(name, key)| (name.as_str(), key.as_ref())),
     )
 }
 

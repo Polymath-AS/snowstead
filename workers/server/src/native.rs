@@ -4,7 +4,9 @@
 //! magic and a truncated or malformed body can succeed. Callers must compare the
 //! returned hashes and sizes with their expected values when those are known.
 
-pub use snowstead_nix_archive::{Compression, Digest, VerifyError as Error, Verifier};
+pub use snowstead_nix_archive::{Compression, Verifier};
+#[cfg(test)]
+pub use snowstead_nix_archive::{Digest, VerifyError as Error};
 
 #[cfg(test)]
 mod tests {

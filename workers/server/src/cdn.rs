@@ -36,7 +36,7 @@ struct DispatchGuard;
 impl DispatchGuard {
     fn try_acquire() -> Option<Self> {
         DISPATCH_ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < DISPATCH_LIMIT).then_some(n + 1)
             })
             .ok()
@@ -74,7 +74,7 @@ async fn pace_request() {
     let interval_ms = INTERVAL.as_millis() as u64;
     let now_ms = Instant::now().saturating_duration_since(epoch).as_millis() as u64;
     let mut slot_ms = 0u64;
-    let _ = NEXT_ALLOWED_MS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+    let _ = NEXT_ALLOWED_MS.try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
         slot_ms = next.max(now_ms);
         Some(slot_ms.saturating_add(interval_ms))
     });

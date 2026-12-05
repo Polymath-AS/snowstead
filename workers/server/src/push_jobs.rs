@@ -70,12 +70,7 @@ fn error(code: u16, message: &str) -> ApiError {
 }
 
 fn fk_not_found(err: sqlx::Error) -> ApiError {
-    if err
-        .as_database_error()
-        .and_then(|e| e.code())
-        .as_deref()
-        == Some("23503")
-    {
+    if err.as_database_error().and_then(|e| e.code()).as_deref() == Some("23503") {
         return error(404, "Cache not found");
     }
     err.into()
@@ -593,7 +588,11 @@ async fn resume(
     // or reusable client credential is persisted with the job.
     let registered: Option<bool> = sqlx::query_scalar(
         "SELECT revoked_at IS NULL FROM api_tokens WHERE jti=$1 AND COALESCE(org_id,'default')=$2",
-    ).bind(&token.id).bind(identity.org()).fetch_optional(&mut *tx).await?;
+    )
+    .bind(&token.id)
+    .bind(identity.org())
+    .fetch_optional(&mut *tx)
+    .await?;
     match registered {
         None => {
             return Err(error(409, "Background authorization requires an API token"));
@@ -861,11 +860,10 @@ async fn complete(
          AND (m.metadata->'references') @> p.references_json::jsonb) LIMIT 1",
     ).bind(&id).bind(cache_id).fetch_optional(&mut *tx).await?;
     if let Some(hash) = missing {
-        let state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM push_jobs WHERE id=$1")
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM push_jobs WHERE id=$1")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
         if state.as_deref() != Some("sealed") {
             return Err(error(409, "Only a sealed job can complete"));
         }

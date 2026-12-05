@@ -690,8 +690,13 @@ async fn withdraw_cache(
     for attempt in 0..MAX_ATTEMPTS {
         match withdraw_cache_once(&state, org, &name, delete).await {
             Ok(response) => return Ok(response),
-            Err(err) if delete && err.status == StatusCode::SERVICE_UNAVAILABLE && attempt + 1 < MAX_ATTEMPTS => {
-                tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1))).await;
+            Err(err)
+                if delete
+                    && err.status == StatusCode::SERVICE_UNAVAILABLE
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)))
+                    .await;
             }
             Err(err) => return Err(err),
         }
@@ -782,7 +787,13 @@ async fn withdraw_cache_once(
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?
+        .map_err(|e| {
+            if retryable_delete_race(&e) {
+                delete_busy()
+            } else {
+                e.into()
+            }
+        })?
         .rows_affected();
     let mut removed = json!({(Protocol::Nix.as_str()): nix});
     for compiler in Compiler::ALL {
@@ -831,7 +842,13 @@ async fn withdraw_cache_once(
         )
         .execute(&mut *tx)
         .await
-        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?;
+        .map_err(|e| {
+            if retryable_delete_race(&e) {
+                delete_busy()
+            } else {
+                e.into()
+            }
+        })?;
         sqlx::query!(
             r#"
                     DELETE FROM upload_sessions
@@ -841,7 +858,13 @@ async fn withdraw_cache_once(
         )
         .execute(&mut *tx)
         .await
-        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?;
+        .map_err(|e| {
+            if retryable_delete_race(&e) {
+                delete_busy()
+            } else {
+                e.into()
+            }
+        })?;
         sqlx::query!(
             r#"
                     DELETE FROM caches
@@ -853,7 +876,13 @@ async fn withdraw_cache_once(
         )
         .execute(&mut *tx)
         .await
-        .map_err(|e| if retryable_delete_race(&e) { delete_busy() } else { e.into() })?;
+        .map_err(|e| {
+            if retryable_delete_race(&e) {
+                delete_busy()
+            } else {
+                e.into()
+            }
+        })?;
         ok(json!({"deleted":true,"name":name,"paths":nix}))
     } else {
         ok(json!({"evicted":true,"name":name,"removed":removed,"pinsDeleted":pins}))

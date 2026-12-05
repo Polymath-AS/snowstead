@@ -104,12 +104,7 @@ fn error(code: u16, message: &str) -> ApiError {
 }
 
 fn fk_not_found(err: sqlx::Error) -> ApiError {
-    if err
-        .as_database_error()
-        .and_then(|e| e.code())
-        .as_deref()
-        == Some("23503")
-    {
+    if err.as_database_error().and_then(|e| e.code()).as_deref() == Some("23503") {
         return error(404, "Not found");
     }
     err.into()
@@ -516,23 +511,23 @@ async fn create(
     // linked by `AND m.session_id IS NULL`, rolls back its duplicate session,
     // and re-reads to reuse the winner's session.
     for attempt in 0..4 {
-    let mut tx =
-        crate::profile_future!(crate::db::begin(state), label = "uploads.create_pool_begin")
-            .await?;
-    #[derive(sqlx::FromRow)]
-    struct CachePolicy {
-        id: i32,
-        is_public: bool,
-        private_caches: bool,
-        storage_limit: Option<i64>,
-    }
-    let CachePolicy {
-        id: cache_id,
-        is_public,
-        private_caches: allowed,
-        storage_limit: capacity,
-    } = sqlx::query_as::<_, CachePolicy>(
-        r#"
+        let mut tx =
+            crate::profile_future!(crate::db::begin(state), label = "uploads.create_pool_begin")
+                .await?;
+        #[derive(sqlx::FromRow)]
+        struct CachePolicy {
+            id: i32,
+            is_public: bool,
+            private_caches: bool,
+            storage_limit: Option<i64>,
+        }
+        let CachePolicy {
+            id: cache_id,
+            is_public,
+            private_caches: allowed,
+            storage_limit: capacity,
+        } = sqlx::query_as::<_, CachePolicy>(
+            r#"
         SELECT
             c.id,
             c.is_public,
@@ -549,29 +544,29 @@ async fn create(
                     AND p.protocol = 'nix'
             )
         "#,
-    )
-    .bind(identity.org())
-    .bind(cache)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| error(404, "Cache not found"))?;
-    decide(
-        identity,
-        Action::Use(Permission::PUSH),
-        &Resource::cache(identity.org(), cache_id, cache),
-    )
-    .map_err(|_| error(403, "Forbidden"))?;
-    if !is_public && !allowed {
-        return Err(error(403, PRIVATE_CACHES_REFUSED));
-    }
-    let mut reused = if let Some(job) = &body.job_id {
-        crate::push_jobs::upload_members(&mut tx, identity, cache_id, job, &members).await?
-    } else {
-        HashMap::new()
-    };
-    // A soft limit: concurrent requests each count before either inserts.
-    let active = sqlx::query_scalar!(
-        r#"
+        )
+        .bind(identity.org())
+        .bind(cache)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| error(404, "Cache not found"))?;
+        decide(
+            identity,
+            Action::Use(Permission::PUSH),
+            &Resource::cache(identity.org(), cache_id, cache),
+        )
+        .map_err(|_| error(403, "Forbidden"))?;
+        if !is_public && !allowed {
+            return Err(error(403, PRIVATE_CACHES_REFUSED));
+        }
+        let mut reused = if let Some(job) = &body.job_id {
+            crate::push_jobs::upload_members(&mut tx, identity, cache_id, job, &members).await?
+        } else {
+            HashMap::new()
+        };
+        // A soft limit: concurrent requests each count before either inserts.
+        let active = sqlx::query_scalar!(
+            r#"
         SELECT COUNT(*) AS "count!"
         FROM upload_sessions u
         JOIN caches c ON c.id = u.cache_id
@@ -579,73 +574,73 @@ async fn create(
             AND u.expires_at > NOW()
             AND u.status IN ('streaming', 'finalizing')
         "#,
-        identity.org(),
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if active + (body.paths.len() - reused.len()) as i64 > 8192 {
-        return Err(error(
-            429,
-            "Too many active upload sessions; finish or abort existing uploads",
-        ));
-    }
-    let mut sessions = Vec::with_capacity(body.paths.len());
-    let mut rows = Vec::with_capacity(body.paths.len());
-    for p in &body.paths {
-        let hash = p.validate()?;
-        if let Some(session) = reused.remove(&p.store_path_hash) {
-            sessions.push(session);
-            continue;
+            identity.org(),
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if active + (body.paths.len() - reused.len()) as i64 > 8192 {
+            return Err(error(
+                429,
+                "Too many active upload sessions; finish or abort existing uploads",
+            ));
         }
-        let id = format!("s2.{}.{}", identity.org(), uuid::Uuid::now_v7());
-        let size = if p.inline {
-            INLINE
-        } else {
-            part_size(signed(p.nar_size))
-        };
-        sessions.push(UploadSession {
-            session_id: id.clone(),
-            part_size: unsigned(size),
-            inline: p.inline,
-            job: body.job_id.as_ref().map(|_| JobSession {
-                status: SessionStatus::Streaming,
-                publication_result: None,
-                retained: None,
-            }),
-        });
-        rows.push((id, p, hash, size));
-    }
-    let ids: Vec<_> = rows.iter().map(|(id, _, _, _)| id.clone()).collect();
-    let hashes: Vec<_> = rows
-        .iter()
-        .map(|(_, p, _, _)| p.store_path_hash.clone())
-        .collect();
-    let paths: Vec<_> = rows
-        .iter()
-        .map(|(_, p, _, _)| p.store_path.clone())
-        .collect();
-    let nar_hashes: Vec<_> = rows.iter().map(|(_, _, hash, _)| hash.clone()).collect();
-    let nar_sizes: Vec<_> = rows.iter().map(|(_, p, _, _)| signed(p.nar_size)).collect();
-    let references: Vec<_> = rows
-        .iter()
-        .map(|(_, p, _, _)| {
-            serde_json::to_string(&p.references.as_deref().unwrap_or_default()).unwrap()
-        })
-        .collect();
-    let derivers: Vec<_> = rows.iter().map(|(_, p, _, _)| p.deriver.clone()).collect();
-    let keys: Vec<_> = ids.iter().map(|id| format!("staging/{id}")).collect();
-    let upload_ids: Vec<_> = rows
-        .iter()
-        .map(|(id, p, _, _)| if p.inline { None } else { Some(id.clone()) })
-        .collect();
-    let sizes: Vec<_> = rows.iter().map(|(_, _, _, size)| *size as i32).collect();
-    if !rows.is_empty() {
-        // Replaying sessions a job already owns starts no new upload.
-        if let Some(limit) = capacity {
-            crate::capacity::admit_upload(state, &mut tx, identity.org(), limit).await?;
+        let mut sessions = Vec::with_capacity(body.paths.len());
+        let mut rows = Vec::with_capacity(body.paths.len());
+        for p in &body.paths {
+            let hash = p.validate()?;
+            if let Some(session) = reused.remove(&p.store_path_hash) {
+                sessions.push(session);
+                continue;
+            }
+            let id = format!("s2.{}.{}", identity.org(), uuid::Uuid::now_v7());
+            let size = if p.inline {
+                INLINE
+            } else {
+                part_size(signed(p.nar_size))
+            };
+            sessions.push(UploadSession {
+                session_id: id.clone(),
+                part_size: unsigned(size),
+                inline: p.inline,
+                job: body.job_id.as_ref().map(|_| JobSession {
+                    status: SessionStatus::Streaming,
+                    publication_result: None,
+                    retained: None,
+                }),
+            });
+            rows.push((id, p, hash, size));
         }
-        sqlx::query!(
-            r#"
+        let ids: Vec<_> = rows.iter().map(|(id, _, _, _)| id.clone()).collect();
+        let hashes: Vec<_> = rows
+            .iter()
+            .map(|(_, p, _, _)| p.store_path_hash.clone())
+            .collect();
+        let paths: Vec<_> = rows
+            .iter()
+            .map(|(_, p, _, _)| p.store_path.clone())
+            .collect();
+        let nar_hashes: Vec<_> = rows.iter().map(|(_, _, hash, _)| hash.clone()).collect();
+        let nar_sizes: Vec<_> = rows.iter().map(|(_, p, _, _)| signed(p.nar_size)).collect();
+        let references: Vec<_> = rows
+            .iter()
+            .map(|(_, p, _, _)| {
+                serde_json::to_string(&p.references.as_deref().unwrap_or_default()).unwrap()
+            })
+            .collect();
+        let derivers: Vec<_> = rows.iter().map(|(_, p, _, _)| p.deriver.clone()).collect();
+        let keys: Vec<_> = ids.iter().map(|id| format!("staging/{id}")).collect();
+        let upload_ids: Vec<_> = rows
+            .iter()
+            .map(|(id, p, _, _)| if p.inline { None } else { Some(id.clone()) })
+            .collect();
+        let sizes: Vec<_> = rows.iter().map(|(_, _, _, size)| *size as i32).collect();
+        if !rows.is_empty() {
+            // Replaying sessions a job already owns starts no new upload.
+            if let Some(limit) = capacity {
+                crate::capacity::admit_upload(state, &mut tx, identity.org(), limit).await?;
+            }
+            sqlx::query!(
+                r#"
         INSERT INTO upload_sessions (
             id, cache_id, store_path_hash, store_path, nar_hash, nar_size,
             file_size, compression, references_json, deriver, status,
@@ -677,26 +672,26 @@ async fn create(
             references_json, deriver, r2_upload_key, r2_upload_id, part_size
         )
         "#,
-            cache_id,
-            capacity,
-            &ids,
-            &hashes,
-            &paths,
-            &nar_hashes,
-            &nar_sizes,
-            &references,
-            &derivers as &[Option<String>],
-            &keys,
-            &upload_ids as &[Option<String>],
-            &sizes,
-            body.job_id.as_deref(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(fk_not_found)?;
-    }
-    if body.job_id.is_some() && !ids.is_empty() {
-        let linked = sqlx::query(
+                cache_id,
+                capacity,
+                &ids,
+                &hashes,
+                &paths,
+                &nar_hashes,
+                &nar_sizes,
+                &references,
+                &derivers as &[Option<String>],
+                &keys,
+                &upload_ids as &[Option<String>],
+                &sizes,
+                body.job_id.as_deref(),
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(fk_not_found)?;
+        }
+        if body.job_id.is_some() && !ids.is_empty() {
+            let linked = sqlx::query(
             "WITH linked AS (UPDATE push_job_members m SET session_id=u.id FROM upload_sessions u \
             WHERE u.id=ANY($1) AND m.job_id=u.push_job_id AND m.store_path_hash=u.store_path_hash \
             AND m.session_id IS NULL \
@@ -708,16 +703,16 @@ async fn create(
         .await
         .map_err(fk_not_found)?
         .rows_affected();
-        if linked != ids.len() as u64 {
-            tx.rollback().await?;
-            if attempt + 1 < 4 {
-                continue;
+            if linked != ids.len() as u64 {
+                tx.rollback().await?;
+                if attempt + 1 < 4 {
+                    continue;
+                }
+                return Err(error(503, "Concurrent write; retry"));
             }
-            return Err(error(503, "Concurrent write; retry"));
         }
-    }
-    tx.commit().await?;
-    return Ok(respond(StatusCode::CREATED, &CreatedSessions { sessions }));
+        tx.commit().await?;
+        return Ok(respond(StatusCode::CREATED, &CreatedSessions { sessions }));
     }
     Err(error(503, "Concurrent write; retry"))
 }
@@ -3059,7 +3054,9 @@ async fn inline_batch(
             results[index] = result_value(&input.session_id, Err(error(404, "Not found")));
             continue;
         };
-        if let Err(e) = authorize_session(identity, &s.org_id, s.cache_id, &s.name, s.job_authorized) {
+        if let Err(e) =
+            authorize_session(identity, &s.org_id, s.cache_id, &s.name, s.job_authorized)
+        {
             results[index] = result_value(&input.session_id, Err(e));
             continue;
         }
@@ -3072,7 +3069,8 @@ async fn inline_batch(
             || signed(input.file_size) > INLINE
             || s.part_size != Some(INLINE as i32)
         {
-            results[index] = result_value(&input.session_id, Err(error(409, "Not an inline upload")));
+            results[index] =
+                result_value(&input.session_id, Err(error(409, "Not an inline upload")));
             continue;
         }
         if s.status != UploadStatus::Streaming || s.push_job_id.is_some() {
@@ -3093,9 +3091,18 @@ async fn inline_batch(
         batch_items.push((index, input, bytes, s));
     }
     if !batch_items.is_empty() {
-        let b_ids: Vec<_> = batch_items.iter().map(|(_, i, _, _)| i.session_id.clone()).collect();
-        let b_sizes: Vec<_> = batch_items.iter().map(|(_, i, _, _)| signed(i.file_size)).collect();
-        let b_hashes: Vec<_> = batch_items.iter().map(|(_, i, _, _)| i.file_hash.clone()).collect();
+        let b_ids: Vec<_> = batch_items
+            .iter()
+            .map(|(_, i, _, _)| i.session_id.clone())
+            .collect();
+        let b_sizes: Vec<_> = batch_items
+            .iter()
+            .map(|(_, i, _, _)| signed(i.file_size))
+            .collect();
+        let b_hashes: Vec<_> = batch_items
+            .iter()
+            .map(|(_, i, _, _)| i.file_hash.clone())
+            .collect();
         sqlx::query(
             "INSERT INTO upload_parts(session_id,part_number,size,etag) \
              SELECT id,1,size,hash FROM UNNEST($1::text[],$2::bigint[],$3::text[]) AS t(id,size,hash) \

@@ -107,7 +107,9 @@ impl SlotGuard {
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         if self.count > 0 {
-            self.slots.available.fetch_add(self.count, Ordering::Release);
+            self.slots
+                .available
+                .fetch_add(self.count, Ordering::Release);
             if self.count == 1 {
                 self.slots.notify.notify_one();
             } else {

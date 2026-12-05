@@ -254,7 +254,12 @@ impl<W: Write> Sink<W> {
                 pos: 0,
             };
             let rc = unsafe {
-                zstd_ffi::ZSTD_compressStream2(cctx_ptr, &mut output, &mut input, zstd_ffi::E_CONTINUE)
+                zstd_ffi::ZSTD_compressStream2(
+                    cctx_ptr,
+                    &mut output,
+                    &mut input,
+                    zstd_ffi::E_CONTINUE,
+                )
             };
             if zstd_ffi::is_error(rc) {
                 return Err(Error::Zstd);
@@ -293,7 +298,12 @@ impl<W: Write> Sink<W> {
                     pos: 0,
                 };
                 let remaining = unsafe {
-                    zstd_ffi::ZSTD_compressStream2(cctx_ptr, &mut output, &mut input, zstd_ffi::E_END)
+                    zstd_ffi::ZSTD_compressStream2(
+                        cctx_ptr,
+                        &mut output,
+                        &mut input,
+                        zstd_ffi::E_END,
+                    )
                 };
                 if zstd_ffi::is_error(remaining) {
                     return Err(Error::Zstd);

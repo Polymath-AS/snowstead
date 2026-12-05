@@ -455,8 +455,14 @@ async fn private_nar_streams_wide_frames_and_meters_beside_the_response(pool: Pg
         body.extend_from_slice(&frame);
     }
     assert!(body == bytes);
-    assert!(widest >= 256 * 1024, "expected wide stream frames, got {widest}");
-    assert_eq!(metered(Some(bytes.len() as i64)).await, Some(bytes.len() as i64));
+    assert!(
+        widest >= 256 * 1024,
+        "expected wide stream frames, got {widest}"
+    );
+    assert_eq!(
+        metered(Some(bytes.len() as i64)).await,
+        Some(bytes.len() as i64)
+    );
     // The admitted transfer counts in full at its start, read or not.
     drop(read(&app, "GET", &path, &auth).await);
     assert_eq!(

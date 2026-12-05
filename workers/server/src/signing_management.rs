@@ -174,12 +174,11 @@ struct History {
 }
 
 async fn current_key(conn: &mut sqlx::PgConnection, cache_id: i32) -> Result<Current, ApiError> {
-    let (signing_key_name, signing_public_key): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT signing_key_name, signing_public_key FROM caches WHERE id = $1",
-    )
-    .bind(cache_id)
-    .fetch_one(conn)
-    .await?;
+    let (signing_key_name, signing_public_key): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT signing_key_name, signing_public_key FROM caches WHERE id = $1")
+            .bind(cache_id)
+            .fetch_one(conn)
+            .await?;
     Ok(Current {
         signing_key_name,
         signing_public_key,

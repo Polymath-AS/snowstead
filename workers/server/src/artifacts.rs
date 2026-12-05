@@ -403,9 +403,13 @@ async fn download(
         return Err(error(StatusCode::NOT_FOUND, "Not Found"));
     }
     if !head {
-        state
-            .bandwidth
-            .record(state, &target.org, target.cache_id, product.as_str(), entry.size as u64);
+        state.bandwidth.record(
+            state,
+            &target.org,
+            target.cache_id,
+            product.as_str(),
+            entry.size as u64,
+        );
     }
     if entry.access_due {
         record_access(state, product, entry.id.clone());
@@ -896,9 +900,8 @@ async fn commit_upload(
         match existing.phase() {
             ArtifactPhase::Reserved => {
                 let adopted = match product {
-                    Compiler::Go => {
-                        sqlx::query(
-                            "UPDATE go_entries \
+                    Compiler::Go => sqlx::query(
+                        "UPDATE go_entries \
                              SET r2_key = $2, \
                                  stored_at = $3, \
                                  uploaded_at = $3, \
@@ -911,21 +914,19 @@ async fn commit_upload(
                                  AND stored_at IS NULL \
                                  AND uploaded_at IS NULL \
                                  AND expires_at > NOW()",
-                        )
-                        .bind(&existing.id)
-                        .bind(&transfer.key)
-                        .bind(transfer.stored_at)
-                        .bind(size)
-                        .bind(output.as_deref().unwrap_or_default())
-                        .bind(target.cache_id)
-                        .bind(&target.generation)
-                        .execute(&state.pool)
-                        .await?
-                        .rows_affected()
-                    }
-                    Compiler::Sccache => {
-                        sqlx::query(
-                            "UPDATE sccache_entries \
+                    )
+                    .bind(&existing.id)
+                    .bind(&transfer.key)
+                    .bind(transfer.stored_at)
+                    .bind(size)
+                    .bind(output.as_deref().unwrap_or_default())
+                    .bind(target.cache_id)
+                    .bind(&target.generation)
+                    .execute(&state.pool)
+                    .await?
+                    .rows_affected(),
+                    Compiler::Sccache => sqlx::query(
+                        "UPDATE sccache_entries \
                              SET r2_key = $2, \
                                  stored_at = $3, \
                                  uploaded_at = $3, \
@@ -937,17 +938,16 @@ async fn commit_upload(
                                  AND stored_at IS NULL \
                                  AND uploaded_at IS NULL \
                                  AND expires_at > NOW()",
-                        )
-                        .bind(&existing.id)
-                        .bind(&transfer.key)
-                        .bind(transfer.stored_at)
-                        .bind(size)
-                        .bind(target.cache_id)
-                        .bind(&target.generation)
-                        .execute(&state.pool)
-                        .await?
-                        .rows_affected()
-                    }
+                    )
+                    .bind(&existing.id)
+                    .bind(&transfer.key)
+                    .bind(transfer.stored_at)
+                    .bind(size)
+                    .bind(target.cache_id)
+                    .bind(&target.generation)
+                    .execute(&state.pool)
+                    .await?
+                    .rows_affected(),
                 };
                 if adopted == 1 {
                     state.evictions.request(&target.org);
@@ -979,7 +979,9 @@ async fn commit_upload(
                 if let ArtifactPhase::Stored(stored_at) = phase {
                     let _ = publish_existing(state, target, product, &existing.id, stored_at).await;
                 }
-                return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
+                return Ok(
+                    (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
+                );
             }
         }
     }
@@ -1017,7 +1019,9 @@ async fn upload(
                         "Action already has a different output",
                     ));
                 }
-                return Ok((StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response());
+                return Ok(
+                    (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
+                );
             }
             ArtifactPhase::Stored(stored_at) => {
                 match product {

@@ -196,12 +196,9 @@ unsafe fn compress_shani(state: &mut [u32; 8], blocks: &[u8]) {
         let cdgh_save = state1;
 
         let mut msg0 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.cast()) }, shuf_mask);
-        let mut msg1 =
-            _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.add(16).cast()) }, shuf_mask);
-        let mut msg2 =
-            _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.add(32).cast()) }, shuf_mask);
-        let mut msg3 =
-            _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.add(48).cast()) }, shuf_mask);
+        let mut msg1 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.add(16).cast()) }, shuf_mask);
+        let mut msg2 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.add(32).cast()) }, shuf_mask);
+        let mut msg3 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.add(48).cast()) }, shuf_mask);
 
         round4!(msg0, 0);
         round4!(msg1, 1);

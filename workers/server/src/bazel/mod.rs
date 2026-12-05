@@ -542,9 +542,11 @@ async fn complete(store: &store::Store, result: &ActionResult) -> Result<bool, A
         tree_digests.push(digest.clone());
     }
     if !tree_digests.is_empty() {
-        let mut fetched = stream::iter(tree_digests.into_iter().map(|digest| async move {
-            blob(store, &digest).await
-        }))
+        let mut fetched = stream::iter(
+            tree_digests
+                .into_iter()
+                .map(|digest| async move { blob(store, &digest).await }),
+        )
         .buffer_unordered(16);
         while let Some(maybe_bytes) = fetched.try_next().await? {
             let Some(bytes) = maybe_bytes else {

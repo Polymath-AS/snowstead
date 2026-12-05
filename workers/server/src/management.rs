@@ -1044,12 +1044,11 @@ async fn put_org(
     .await?;
     // Slug uniqueness across both `slug` and `moving_from` is enforced lock-free
     // by `org_slug_claims` (unique primary key maintained by trigger on `orgs`).
-    let current: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT slug, moving_from, limits_version FROM orgs WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let current: Option<(String, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT slug, moving_from, limits_version FROM orgs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if let Some(stored) = current.as_ref().and_then(|o| o.2) {
         if version.is_some_and(|incoming| incoming <= stored) {
             tx.commit().await?;

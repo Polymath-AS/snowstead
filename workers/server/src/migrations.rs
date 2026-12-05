@@ -69,7 +69,9 @@ fn is_concurrent_ddl_race(err: &anyhow::Error) -> bool {
         .and_then(|db| db.code());
     matches!(
         code.as_deref(),
-        Some("23505" | "42P07" | "42701" | "42710" | "42723" | "42P01" | "40001" | "40P01" | "XX000")
+        Some(
+            "23505" | "42P07" | "42701" | "42710" | "42723" | "42P01" | "40001" | "40P01" | "XX000"
+        )
     )
 }
 

@@ -32,7 +32,7 @@ struct AccessWriteGuard;
 impl AccessWriteGuard {
     fn try_acquire() -> Option<Self> {
         ACCESS_WRITES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_ACCESS_WRITES).then_some(current + 1)
             })
             .ok()

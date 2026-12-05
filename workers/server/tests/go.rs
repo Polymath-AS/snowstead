@@ -289,12 +289,11 @@ async fn go_auth_checksum_immutable_replay_and_expiry(pool: PgPool) {
     }
     let metered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Some(metered) = sqlx::query_scalar::<_, i64>(
-                "SELECT bytes FROM bandwidth_daily WHERE product='go'",
-            )
-            .fetch_optional(&pool)
-            .await
-            .unwrap()
+            if let Some(metered) =
+                sqlx::query_scalar::<_, i64>("SELECT bytes FROM bandwidth_daily WHERE product='go'")
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap()
             {
                 break metered;
             }

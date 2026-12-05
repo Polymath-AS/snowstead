@@ -325,8 +325,8 @@ mod linux {
                 let n = n as usize;
                 let mut off = 0usize;
                 while off < n {
-                    let reclen = u16::from_ne_bytes([self.dents[off + 16], self.dents[off + 17]])
-                        as usize;
+                    let reclen =
+                        u16::from_ne_bytes([self.dents[off + 16], self.dents[off + 17]]) as usize;
                     let dtype = self.dents[off + 18];
                     let name_start = off + 19;
                     let name_end = self.dents[name_start..off + reclen]

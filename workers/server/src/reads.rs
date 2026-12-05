@@ -38,7 +38,7 @@ struct AccessWriteGuard;
 impl AccessWriteGuard {
     fn try_acquire() -> Option<Self> {
         ACCESS_WRITES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_ACCESS_WRITES).then_some(n + 1)
             })
             .ok()
@@ -668,7 +668,8 @@ fn scoped_narinfo(
     let body = signing::render_at(
         &url,
         &nar,
-        key.as_ref().map(|(name, key)| (name.as_str(), key.as_ref())),
+        key.as_ref()
+            .map(|(name, key)| (name.as_str(), key.as_ref())),
     )?;
     let etag = format!("\"{}\"", hex::encode(Sha256::digest(body.as_bytes())));
     // Key activation can change these bytes without changing publication time.
