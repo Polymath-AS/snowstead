@@ -313,6 +313,9 @@ async fn reporting_uses_replica_but_policy_and_mutations_use_primary(pool: PgPoo
         CREATE TABLE replica.bazel_usage (LIKE public.bazel_usage INCLUDING ALL);
         CREATE TABLE replica.cache_protocols (LIKE public.cache_protocols INCLUDING ALL);
         CREATE TABLE replica.published_paths (LIKE public.published_paths INCLUDING ALL);
+        CREATE TABLE replica.pins (LIKE public.pins INCLUDING ALL);
+        CREATE TABLE replica.pin_revisions (LIKE public.pin_revisions INCLUDING ALL);
+        CREATE TABLE replica.pin_paths (LIKE public.pin_paths INCLUDING ALL);
         CREATE TABLE replica.nix_cache_usage_deltas (LIKE public.nix_cache_usage_deltas INCLUDING ALL);
         INSERT INTO replica.orgs(id,slug) VALUES ('old_alpha','old-alpha'),('old_beta','old-beta');
         INSERT INTO replica.caches(name,org_id,path_count,size) VALUES ('old','old_alpha',3,17);",
@@ -1159,4 +1162,80 @@ async fn org_limit_version_never_moves_backwards_at_write_time(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(stored, ("raced".into(), Some(30), 3));
+}
+
+#[sqlx::test(migrator = "snowstead_server::migrations::MIGRATOR")]
+async fn list_caches_reports_pinned_size_and_monthly_bandwidth(pool: PgPool) {
+    let app = router(state(pool.clone()));
+    let base = "/_api/v1/orgs/org_metrics";
+    let (status, _, _) = call(&app, "PUT", base, json!({"slug":"metrics"}), None).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::raw_sql(
+        "INSERT INTO caches(name,org_id,is_public) VALUES ('nix-and-go','org_metrics',true), ('go-only','org_metrics',false);
+        INSERT INTO cache_protocols(cache_id,protocol)
+        SELECT id, p FROM caches, (VALUES ('nix'), ('go')) AS t(p) WHERE org_id='org_metrics' AND name='nix-and-go';
+        INSERT INTO cache_protocols(cache_id,protocol)
+        SELECT id, 'go' FROM caches WHERE org_id='org_metrics' AND name='go-only';
+        INSERT INTO blob_objects(file_hash,file_size,compression,r2_key)
+        VALUES
+            ('sha256:file-a',100,'zstd','blob-a'),
+            ('sha256:file-b',250,'zstd','blob-b'),
+            ('sha256:file-c',400,'zstd','blob-c');
+        INSERT INTO published_paths(cache_id,store_path_hash,store_path,nar_hash,nar_size,blob_object_id)
+        SELECT c.id, v.hash, '/nix/store/' || v.hash || '-pkg', 'sha256:' || v.hash, b.file_size * 2, b.id
+        FROM caches c
+        CROSS JOIN (VALUES ('hasha','blob-a'), ('hashb','blob-b'), ('hashc','blob-c')) AS v(hash,key)
+        JOIN blob_objects b ON b.r2_key = v.key
+        WHERE c.org_id='org_metrics' AND c.name='nix-and-go';
+        -- Active pin covering hasha and hashb, plus a second pin overlapping hasha (must not double-count),
+        -- plus an expired superseded revision covering hashc (must not count).
+        INSERT INTO pins(id,cache_id,name,keep_kind,keep_value,current_revision)
+        SELECT 'pin-1', id, 'release', 'days', 7, 2 FROM caches WHERE org_id='org_metrics' AND name='nix-and-go';
+        INSERT INTO pins(id,cache_id,name,keep_kind,keep_value,current_revision)
+        SELECT 'pin-2', id, 'overlap', 'forever', NULL, 1 FROM caches WHERE org_id='org_metrics' AND name='nix-and-go';
+        INSERT INTO pin_revisions(id,pin_id,revision,store_path,superseded_at)
+        VALUES
+            ('rev-1-old','pin-1',1,'/nix/store/hashc-pkg', now() - interval '30 days'),
+            ('rev-1-cur','pin-1',2,'/nix/store/hasha-pkg', NULL),
+            ('rev-2-cur','pin-2',1,'/nix/store/hasha-pkg', NULL);
+        INSERT INTO pin_paths(revision_id,cache_id,store_path_hash)
+        SELECT v.rev, c.id, v.hash
+        FROM caches c
+        CROSS JOIN (VALUES
+            ('rev-1-old','hashc'),
+            ('rev-1-cur','hasha'),
+            ('rev-1-cur','hashb'),
+            ('rev-2-cur','hasha')
+        ) AS v(rev, hash)
+        WHERE c.org_id='org_metrics' AND c.name='nix-and-go';
+        INSERT INTO bandwidth_daily(org_id,cache_id,product,day,bytes,public_bytes)
+        SELECT 'org_metrics', id, 'nix', (now() AT TIME ZONE 'UTC')::date, 1000, 2500
+        FROM caches WHERE org_id='org_metrics' AND name='nix-and-go';
+        INSERT INTO bandwidth_daily(org_id,cache_id,product,day,bytes,public_bytes)
+        SELECT 'org_metrics', id, 'go', (now() AT TIME ZONE 'UTC')::date, 500, 0
+        FROM caches WHERE org_id='org_metrics' AND name='nix-and-go';
+        INSERT INTO bandwidth_daily(org_id,cache_id,product,day,bytes,public_bytes)
+        SELECT 'org_metrics', id, 'go', (now() AT TIME ZONE 'UTC')::date, 300, 0
+        FROM caches WHERE org_id='org_metrics' AND name='go-only';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, _, body) = call(&app, "GET", &format!("{base}/caches"), Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let caches = body["caches"].as_array().unwrap();
+    assert_eq!(caches.len(), 2);
+
+    // Ordered by name: go-only, then nix-and-go.
+    assert_eq!(caches[0]["name"], "go-only");
+    assert_eq!(caches[0]["pinnedSize"], 0);
+    assert_eq!(caches[0]["servedThisMonth"], 300);
+    assert_eq!(caches[0]["publicServedThisMonth"], 0);
+
+    assert_eq!(caches[1]["name"], "nix-and-go");
+    assert_eq!(caches[1]["size"], 750);
+    assert_eq!(caches[1]["pinnedSize"], 350);
+    assert_eq!(caches[1]["servedThisMonth"], 1500);
+    assert_eq!(caches[1]["publicServedThisMonth"], 2500);
 }

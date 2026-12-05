@@ -823,6 +823,34 @@ async fn cache_summaries(
                         AND ($2::text IS NULL OR c.name = $2)
                 ))
             GROUP BY b.cache_id
+        ), pinned AS MATERIALIZED (
+            SELECT
+                e.cache_id,
+                COALESCE(SUM(b.file_size), 0)::bigint AS bytes
+            FROM (
+                SELECT DISTINCT
+                    m.cache_id,
+                    m.store_path_hash
+                FROM pin_paths m
+                JOIN pin_revisions r ON r.id = m.revision_id
+                JOIN pins p ON p.id = r.pin_id
+                WHERE m.cache_id = ANY(ARRAY(
+                    SELECT c.id
+                    FROM caches c
+                    WHERE ($1::text IS NULL OR c.org_id = $1)
+                        AND ($2::text IS NULL OR c.name = $2)
+                ))
+                    AND (
+                        r.revision = p.current_revision
+                        OR p.keep_kind = 'forever'
+                        OR (p.keep_kind = 'revisions' AND r.revision > p.current_revision - p.keep_value)
+                        OR (p.keep_kind = 'days' AND r.superseded_at > NOW() - p.keep_value * INTERVAL '1 day')
+                    )
+            ) kept
+            JOIN published_paths e ON e.cache_id = kept.cache_id
+                AND e.store_path_hash = kept.store_path_hash
+            JOIN blob_objects b ON b.id = e.blob_object_id
+            GROUP BY e.cache_id
         ), deltas AS (
             SELECT
                 cache_id,
@@ -861,6 +889,7 @@ async fn cache_summaries(
             GROUP BY c.id, o.slug, d.path_delta, d.size_delta
         )
         SELECT (s.summary || JSONB_BUILD_OBJECT(
+            'pinnedSize', COALESCE(pin.bytes, 0),
             'servedThisMonth', COALESCE(m.origin, 0),
             'publicServedThisMonth', COALESCE(m.public, 0),
             'servedThisMonthByProduct', JSONB_BUILD_OBJECT(
@@ -871,6 +900,7 @@ async fn cache_summaries(
         ))::text AS "summary!"
         FROM summaries s
         LEFT JOIN monthly m ON m.cache_id = s.id
+        LEFT JOIN pinned pin ON pin.cache_id = s.id
         ORDER BY s.name
         "#,
         scope,
