@@ -76,7 +76,7 @@ let
           grpc_read_timeout 300s;
           grpc_send_timeout 300s;
         }
-        location ~ ^/[^/]+/(nix-cache-info|[0-9a-z]{32}\.narinfo)$ {
+        location ~ "^/[^/]+/(nix-cache-info|[0-9a-z]{32}\.narinfo)$" {
           proxy_pass http://snowstead;
           proxy_http_version 1.1;
           proxy_set_header Connection "";
