@@ -376,13 +376,20 @@ struct Target {
     capacity: i64,
 }
 
+pub(super) struct Opened {
+    pub(super) store: store::Store,
+    pub(super) org: String,
+    pub(super) cache_id: i32,
+    pub(super) public: bool,
+}
+
 async fn open(
     state: &AppState,
     owner: Option<&str>,
     instance: &str,
     headers: &HeaderMap,
     write: bool,
-) -> Result<(store::Store, bool), ApiError> {
+) -> Result<Opened, ApiError> {
     let (slug, name) = match owner {
         // On an organization host the host names the organization and the
         // instance names only the cache.
@@ -392,42 +399,70 @@ async fn open(
     if !cache::valid_name(slug, cache::SLUG_MAX) || !cache::valid_name(name, cache::NAME_MAX) {
         return Err(cache::not_found());
     }
-    let target: Target = sqlx::query_as(
-        "SELECT c.id, c.org_id AS org, c.is_public AS public, o.private_caches,
-            b.generation, b.capacity FROM caches c JOIN orgs o ON o.id=c.org_id
-            JOIN bazel_caches b ON b.cache_id=c.id
-            WHERE o.slug=$1 AND c.name=$2 AND EXISTS
-            (SELECT 1 FROM cache_protocols p WHERE p.cache_id=c.id AND p.protocol='bazel')",
-    )
-    .bind(slug)
-    .bind(name)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(cache::not_found)?;
-    cache::authorize_protocol(
-        state,
-        headers,
-        Protocol::Bazel,
-        &Resource::cache(&target.org, target.id, name),
-        target.public,
-        write,
-    )
-    .await?;
+    let target = if write {
+        // Run cache target lookup and caller authentication concurrently on
+        // writes, preserving 404-before-401 error precedence.
+        let target_fut = sqlx::query_as::<_, Target>(
+            "SELECT c.id, c.org_id AS org, c.is_public AS public, o.private_caches,
+                b.generation, b.capacity FROM caches c JOIN orgs o ON o.id=c.org_id
+                JOIN bazel_caches b ON b.cache_id=c.id
+                WHERE o.slug=$1 AND c.name=$2 AND EXISTS
+                (SELECT 1 FROM cache_protocols p WHERE p.cache_id=c.id AND p.protocol='bazel')",
+        )
+        .bind(slug)
+        .bind(name)
+        .fetch_optional(&state.pool);
+        let caller_fut = cache::caller(state, headers, crate::protocol_policy::CallerLimit::Push);
+        let (target_res, caller_res) = tokio::join!(target_fut, caller_fut);
+        let target = target_res?.ok_or_else(cache::not_found)?;
+        let principal = caller_res?;
+        crate::authz::authorize(
+            &principal,
+            crate::authz::Action::Use(Protocol::Bazel.write()),
+            &Resource::cache(&target.org, target.id, name),
+        )?;
+        target
+    } else {
+        let target: Target = sqlx::query_as(
+            "SELECT c.id, c.org_id AS org, c.is_public AS public, o.private_caches,
+                b.generation, b.capacity FROM caches c JOIN orgs o ON o.id=c.org_id
+                JOIN bazel_caches b ON b.cache_id=c.id
+                WHERE o.slug=$1 AND c.name=$2 AND EXISTS
+                (SELECT 1 FROM cache_protocols p WHERE p.cache_id=c.id AND p.protocol='bazel')",
+        )
+        .bind(slug)
+        .bind(name)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(cache::not_found)?;
+        cache::authorize_protocol(
+            state,
+            headers,
+            Protocol::Bazel,
+            &Resource::cache(&target.org, target.id, name),
+            target.public,
+            false,
+        )
+        .await?;
+        target
+    };
     if write && !target.public && !target.private_caches {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "Private cache uploads are disabled",
         ));
     }
-    Ok((
-        store::Store::new(
+    Ok(Opened {
+        store: store::Store::new(
             state.storage.clone(),
             &target.generation,
             target.capacity as u64,
         )
         .announcing(state.bazel.clone()),
-        target.public,
-    ))
+        org: target.org,
+        cache_id: target.id,
+        public: target.public,
+    })
 }
 
 fn failure(error: std::io::Error) -> ApiError {
@@ -712,7 +747,7 @@ async fn http(
     }
     let (parts, body) = request.into_parts();
     // The HTTP organization path is already rewritten to the canonical route.
-    let (store, public) = open(
+    let opened = open(
         &state,
         None,
         &format!("{slug}/{name}"),
@@ -720,6 +755,8 @@ async fn http(
         method == Method::PUT,
     )
     .await?;
+    let store = opened.store;
+    let public = opened.public;
     if method == Method::PUT {
         let size = cache::content_length(&parts.headers, store.max_blob_size())?;
         if kind == Kind::Ac {
@@ -737,7 +774,7 @@ async fn http(
             }
             let result = ActionResult::decode(bytes.as_ref())
                 .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid action result"))?;
-            match write_action_result(&store, &digest, bytes.to_vec(), &result).await? {
+            match write_action_result(&store, &digest, bytes.into(), &result).await? {
                 ActionWrite::Stored => {}
                 ActionWrite::TooLarge => {
                     return Err(ApiError::new(
@@ -833,6 +870,11 @@ async fn http(
         };
         (size, body)
     };
+    if method == Method::GET {
+        state
+            .bandwidth
+            .record(&state, &opened.org, opened.cache_id, "bazel", size);
+    }
     Ok((
         [
             ("content-type", "application/octet-stream"),

@@ -1473,7 +1473,18 @@ async fn eviction(
     )
     .execute(&mut *tx)
     .await?;
-    let rows = sqlx::query!(
+    #[derive(sqlx::FromRow)]
+    struct EvictionRow {
+        kind: String,
+        id: String,
+        cache_id: i32,
+        name: String,
+        key: String,
+        size: i64,
+        last_accessed_at: Option<DateTime<Utc>>,
+        epoch: String,
+    }
+    let rows: Vec<EvictionRow> = sqlx::query_as(
         r#"
         WITH active AS MATERIALIZED (
             SELECT
@@ -1484,92 +1495,134 @@ async fn eviction(
             WHERE c.org_id = $1
                 AND (u.status = 'finalizing'
                     OR (u.status IN ('pending', 'uploading', 'streaming') AND u.expires_at > NOW()))
+        ), pinned AS MATERIALIZED (
+            SELECT DISTINCT
+                m.cache_id,
+                m.store_path_hash
+            FROM pin_paths m
+            JOIN pin_revisions r ON r.id = m.revision_id
+            JOIN pins p ON p.id = r.pin_id
+            JOIN caches c ON c.id = m.cache_id
+            WHERE c.org_id = $1
+                AND (
+                    r.revision = p.current_revision
+                    OR p.keep_kind = 'forever'
+                    OR (p.keep_kind = 'revisions' AND r.revision > p.current_revision - p.keep_value)
+                    OR (p.keep_kind = 'days' AND r.superseded_at > NOW() - p.keep_value * INTERVAL '1 day')
+                )
+        ), job_protected AS MATERIALIZED (
+            SELECT
+                j.cache_id,
+                j.store_path_hash
+            FROM nix_job_protected_paths($1, NOW()) j
+        ), installing AS MATERIALIZED (
+            SELECT
+                i.file_hash,
+                i.compression
+            FROM nar_installations i
         ), victims AS (
-            SELECT
-                'nix'::text AS kind,
-                e.id::text AS id,
-                c.id AS cache_id,
-                c.name,
-                e.store_path AS key,
-                b.file_size AS size,
-                e.last_accessed_at,
-                GREATEST(e.last_pushed_at, e.last_accessed_at) AS used
-            FROM published_paths e
-            JOIN caches c ON c.id = e.cache_id
-            JOIN blob_objects b ON b.id = e.blob_object_id
-            WHERE c.org_id = $1
-                AND NOT nix_path_pinned(e.cache_id, e.store_path_hash, NOW())
-                AND NOT EXISTS (
-                    SELECT 1 FROM nix_job_protected_paths($1, NOW()) j
-                    WHERE j.cache_id=e.cache_id AND j.store_path_hash=e.store_path_hash
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM active a
-                    WHERE a.cache_id = e.cache_id
-                        AND a.store_path_hash = e.store_path_hash
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM nar_installations i
-                    WHERE i.file_hash = b.file_hash
-                        AND i.compression = b.compression
-                )
+            (
+                SELECT
+                    'nix'::text AS kind,
+                    e.id::text AS id,
+                    c.id AS cache_id,
+                    c.name,
+                    e.store_path AS key,
+                    b.file_size AS size,
+                    e.last_accessed_at,
+                    GREATEST(e.last_pushed_at, e.last_accessed_at) AS used
+                FROM published_paths e
+                JOIN caches c ON c.id = e.cache_id
+                JOIN blob_objects b ON b.id = e.blob_object_id
+                WHERE c.org_id = $1
+                    AND ($2::text IS NULL
+                        OR (GREATEST(e.last_pushed_at, e.last_accessed_at), 'nix'::text, e.id::text)
+                            > (TO_TIMESTAMP($2::double precision), $3::text, $4::text))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM pinned p
+                        WHERE p.cache_id = e.cache_id AND p.store_path_hash = e.store_path_hash
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM job_protected j
+                        WHERE j.cache_id = e.cache_id AND j.store_path_hash = e.store_path_hash
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM active a
+                        WHERE a.cache_id = e.cache_id AND a.store_path_hash = e.store_path_hash
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM installing i
+                        WHERE i.file_hash = b.file_hash AND i.compression = b.compression
+                    )
+                ORDER BY GREATEST(e.last_pushed_at, e.last_accessed_at), e.id::text
+                LIMIT $5
+            )
             UNION ALL
-            SELECT
-                'go',
-                e.id,
-                c.id,
-                c.name,
-                e.action,
-                e.size,
-                e.last_accessed_at,
-                GREATEST(e.uploaded_at, e.last_accessed_at)
-            FROM go_entries e
-            JOIN caches c ON c.id = e.cache_id
-            WHERE c.org_id = $1
-                AND e.generation = c.go_generation
-                AND e.uploaded_at IS NOT NULL
-                AND e.expires_at > NOW()
+            (
+                SELECT
+                    'go'::text AS kind,
+                    e.id,
+                    c.id,
+                    c.name,
+                    e.action,
+                    e.size,
+                    e.last_accessed_at,
+                    GREATEST(e.uploaded_at, e.last_accessed_at) AS used
+                FROM go_entries e
+                JOIN caches c ON c.id = e.cache_id
+                WHERE c.org_id = $1
+                    AND e.generation = c.go_generation
+                    AND e.uploaded_at IS NOT NULL
+                    AND e.expires_at > NOW()
+                    AND ($2::text IS NULL
+                        OR (GREATEST(e.uploaded_at, e.last_accessed_at), 'go'::text, e.id)
+                            > (TO_TIMESTAMP($2::double precision), $3::text, $4::text))
+                ORDER BY GREATEST(e.uploaded_at, e.last_accessed_at), e.id
+                LIMIT $5
+            )
             UNION ALL
-            SELECT
-                'sccache',
-                e.id,
-                c.id,
-                c.name,
-                e.action,
-                e.size,
-                e.last_accessed_at,
-                GREATEST(e.uploaded_at, e.last_accessed_at)
-            FROM sccache_entries e
-            JOIN caches c ON c.id = e.cache_id
-            WHERE c.org_id = $1
-                AND e.generation = c.sccache_generation
-                AND e.uploaded_at IS NOT NULL
-                AND e.expires_at > NOW()
+            (
+                SELECT
+                    'sccache'::text AS kind,
+                    e.id,
+                    c.id,
+                    c.name,
+                    e.action,
+                    e.size,
+                    e.last_accessed_at,
+                    GREATEST(e.uploaded_at, e.last_accessed_at) AS used
+                FROM sccache_entries e
+                JOIN caches c ON c.id = e.cache_id
+                WHERE c.org_id = $1
+                    AND e.generation = c.sccache_generation
+                    AND e.uploaded_at IS NOT NULL
+                    AND e.expires_at > NOW()
+                    AND ($2::text IS NULL
+                        OR (GREATEST(e.uploaded_at, e.last_accessed_at), 'sccache'::text, e.id)
+                            > (TO_TIMESTAMP($2::double precision), $3::text, $4::text))
+                ORDER BY GREATEST(e.uploaded_at, e.last_accessed_at), e.id
+                LIMIT $5
+            )
         )
         SELECT
-            kind AS "kind!",
-            id AS "id!",
-            cache_id AS "cache_id!",
-            name AS "name!",
-            key AS "key!",
-            size AS "size!",
+            kind,
+            id,
+            cache_id,
+            name,
+            key,
+            size,
             last_accessed_at,
-            used,
-            EXTRACT(EPOCH FROM used)::text AS "epoch!"
+            EXTRACT(EPOCH FROM used)::text AS epoch
         FROM victims
-        WHERE $2::text IS NULL
-            OR (used, kind, id) > (TO_TIMESTAMP($2::double precision), $3::text, $4::text)
         ORDER BY used, kind, id
         LIMIT $5
         "#,
-        org,
-        used,
-        kind,
-        id,
-        limit + 1
     )
+    .bind(org)
+    .bind(&used)
+    .bind(&kind)
+    .bind(&id)
+    .bind(limit + 1)
     .fetch_all(&mut *tx)
     .await?;
     let history = sqlx::query!(

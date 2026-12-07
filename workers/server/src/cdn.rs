@@ -645,8 +645,12 @@ pub(crate) async fn run_edge(state: AppState, stopped: tokio_util::sync::Cancell
         let wait = match drained {
             Ok(Some(due)) => due,
             Ok(None) => EDGE_IDLE,
-            Err(_) => {
-                tracing::warn!("Edge invalidations retained for retry");
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    status = err.status.as_u16(),
+                    "Edge invalidations retained for retry"
+                );
                 backoff = (backoff * 2).min(EDGE_IDLE);
                 backoff
             }

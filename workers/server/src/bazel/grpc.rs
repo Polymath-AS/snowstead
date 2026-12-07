@@ -9,7 +9,7 @@ use prost::Message;
 use tonic::{Request, Response, Status};
 
 use super::{
-    ActionRead, ActionWrite, MAX_METADATA, blob, failure, open, proto, read_action_result,
+    ActionRead, ActionWrite, MAX_METADATA, Opened, blob, failure, open, proto, read_action_result,
     store::{Kind, Store},
     valid_digest, write_action_result,
 };
@@ -75,12 +75,12 @@ fn organization<T>(request: &Request<T>) -> Option<&str> {
 }
 
 impl Cache {
-    async fn store<T>(
+    async fn open_cache<T>(
         &self,
         request: &Request<T>,
         instance: &str,
         write: bool,
-    ) -> Result<Store, Status> {
+    ) -> Result<Opened, Status> {
         open(
             &self.0,
             organization(request),
@@ -89,8 +89,18 @@ impl Cache {
             write,
         )
         .await
-        .map(|(store, _)| store)
         .map_err(status)
+    }
+
+    async fn store<T>(
+        &self,
+        request: &Request<T>,
+        instance: &str,
+        write: bool,
+    ) -> Result<Store, Status> {
+        self.open_cache(request, instance, write)
+            .await
+            .map(|opened| opened.store)
     }
 }
 
@@ -138,17 +148,24 @@ impl action_cache_server::ActionCache for Cache {
         &self,
         request: Request<GetActionResultRequest>,
     ) -> Result<Response<ActionResult>, Status> {
-        let store = self
-            .store(&request, &request.get_ref().instance_name, false)
+        let opened = self
+            .open_cache(&request, &request.get_ref().instance_name, false)
             .await?;
         let request = request.into_inner();
         algorithm(request.digest_function)?;
         let digest = digest(request.action_digest)?;
-        match read_action_result(&store, &digest.hash)
+        match read_action_result(&opened.store, &digest.hash)
             .await
             .map_err(status)?
         {
-            ActionRead::Found { result, .. } => {
+            ActionRead::Found { bytes, result } => {
+                self.0.bandwidth.record(
+                    &self.0,
+                    &opened.org,
+                    opened.cache_id,
+                    "bazel",
+                    bytes.len() as u64,
+                );
                 // Inlining is a client preference, not a requirement. Blob digests remain
                 // available through CAS and ByteStream without expanding this response.
                 Ok(Response::new(*result))
@@ -280,9 +297,10 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
         &self,
         request: Request<BatchReadBlobsRequest>,
     ) -> Result<Response<BatchReadBlobsResponse>, Status> {
-        let store = self
-            .store(&request, &request.get_ref().instance_name, false)
+        let opened = self
+            .open_cache(&request, &request.get_ref().instance_name, false)
             .await?;
+        let store = opened.store;
         let request = request.into_inner();
         algorithm(request.digest_function)?;
         let total = request
@@ -298,7 +316,7 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
         if request.digests.len() > 1024 || total > MAX_METADATA as u64 {
             return Err(Status::resource_exhausted("Batch exceeds advertised limit"));
         }
-        let responses = stream::iter(request.digests.into_iter().map(|digest| {
+        let responses: Vec<_> = stream::iter(request.digests.into_iter().map(|digest| {
             let store = store.clone();
             async move {
                 let result = blob(&store, &digest)
@@ -320,6 +338,10 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
         .buffer_unordered(32)
         .collect()
         .await;
+        let served: u64 = responses.iter().map(|r| r.data.len() as u64).sum();
+        self.0
+            .bandwidth
+            .record(&self.0, &opened.org, opened.cache_id, "bazel", served);
         Ok(Response::new(BatchReadBlobsResponse { responses }))
     }
 
@@ -328,9 +350,13 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
         &self,
         request: Request<GetTreeRequest>,
     ) -> Result<Response<Self::GetTreeStream>, Status> {
-        let store = self
-            .store(&request, &request.get_ref().instance_name, false)
+        let opened = self
+            .open_cache(&request, &request.get_ref().instance_name, false)
             .await?;
+        let state = self.0.clone();
+        let org = opened.org;
+        let cache_id = opened.cache_id;
+        let store = opened.store;
         let request = request.into_inner();
         algorithm(request.digest_function)?;
         if !request.page_token.is_empty() {
@@ -342,59 +368,67 @@ impl content_addressable_storage_server::ContentAddressableStorage for Cache {
         let in_flight = FuturesUnordered::new();
         let stream = stream::try_unfold(
             (store, pending, HashSet::new(), in_flight, false),
-            |(store, mut pending, mut seen, mut in_flight, mut root_checked)| async move {
-                loop {
-                    while in_flight.len() < GET_TREE_CONCURRENCY {
-                        let Some(digest) = pending.pop_front() else {
-                            break;
-                        };
-                        if !seen.insert(digest.hash.clone()) {
-                            continue;
+            move |(store, mut pending, mut seen, mut in_flight, mut root_checked)| {
+                let state = state.clone();
+                let org = org.clone();
+                async move {
+                    loop {
+                        while in_flight.len() < GET_TREE_CONCURRENCY {
+                            let Some(digest) = pending.pop_front() else {
+                                break;
+                            };
+                            if !seen.insert(digest.hash.clone()) {
+                                continue;
+                            }
+                            if seen.len() > 100_000 {
+                                return Err(Status::resource_exhausted(
+                                    "Directory tree exceeds traversal limit",
+                                ));
+                            }
+                            let store = store.clone();
+                            in_flight
+                                .push(async move { blob(&store, &digest).await.map_err(status) });
+                            if !root_checked {
+                                break;
+                            }
                         }
-                        if seen.len() > 100_000 {
+                        let Some(result) = in_flight.next().await else {
+                            return Ok(None);
+                        };
+                        let Some(bytes) = result? else {
+                            if !root_checked {
+                                return Err(Status::not_found("Directory root missing"));
+                            }
+                            // Evicted descendants do not hide available siblings.
+                            continue;
+                        };
+                        root_checked = true;
+                        let directory = Directory::decode(bytes.as_slice())
+                            .map_err(|_| Status::data_loss("Invalid directory"))?;
+                        state
+                            .bandwidth
+                            .record(&state, &org, cache_id, "bazel", bytes.len() as u64);
+                        for child in &directory.directories {
+                            let child = child
+                                .digest
+                                .clone()
+                                .filter(valid_digest)
+                                .ok_or_else(|| Status::data_loss("Invalid child digest"))?;
+                            pending.push_back(child);
+                        }
+                        if pending.len() + in_flight.len() > 100_000 {
                             return Err(Status::resource_exhausted(
                                 "Directory tree exceeds traversal limit",
                             ));
                         }
-                        let store = store.clone();
-                        in_flight.push(async move { blob(&store, &digest).await.map_err(status) });
-                        if !root_checked {
-                            break;
-                        }
+                        return Ok(Some((
+                            GetTreeResponse {
+                                directories: vec![directory],
+                                next_page_token: String::new(),
+                            },
+                            (store, pending, seen, in_flight, root_checked),
+                        )));
                     }
-                    let Some(result) = in_flight.next().await else {
-                        return Ok(None);
-                    };
-                    let Some(bytes) = result? else {
-                        if !root_checked {
-                            return Err(Status::not_found("Directory root missing"));
-                        }
-                        // Evicted descendants do not hide available siblings.
-                        continue;
-                    };
-                    root_checked = true;
-                    let directory = Directory::decode(bytes.as_slice())
-                        .map_err(|_| Status::data_loss("Invalid directory"))?;
-                    for child in &directory.directories {
-                        let child = child
-                            .digest
-                            .clone()
-                            .filter(valid_digest)
-                            .ok_or_else(|| Status::data_loss("Invalid child digest"))?;
-                        pending.push_back(child);
-                    }
-                    if pending.len() + in_flight.len() > 100_000 {
-                        return Err(Status::resource_exhausted(
-                            "Directory tree exceeds traversal limit",
-                        ));
-                    }
-                    return Ok(Some((
-                        GetTreeResponse {
-                            directories: vec![directory],
-                            next_page_token: String::new(),
-                        },
-                        (store, pending, seen, in_flight, root_checked),
-                    )));
                 }
             },
         );
@@ -514,7 +548,7 @@ impl ByteStream for Cache {
             &request.get_ref().resource_name,
             organization(&request).is_some(),
         )?;
-        let store = self.store(&request, &instance, false).await?;
+        let opened = self.open_cache(&request, &instance, false).await?;
         let request = request.into_inner();
         if request.read_offset < 0 || request.read_limit < 0 {
             return Err(Status::invalid_argument("Negative read offset or limit"));
@@ -522,17 +556,27 @@ impl ByteStream for Cache {
         if request.read_offset > digest.size_bytes {
             return Err(Status::out_of_range("Read offset exceeds blob size"));
         }
-        let object = store
-            .read_kind_stream_range(
-                Kind::Cas,
-                &digest.hash,
-                digest.size_bytes as u64,
-                request.read_offset as u64,
-                request.read_limit as u64,
-            )
+        let size = digest.size_bytes as u64;
+        let start = request.read_offset as u64;
+        let limit = request.read_limit as u64;
+        let object = opened
+            .store
+            .read_kind_stream_range(Kind::Cas, &digest.hash, size, start, limit)
             .await
             .map_err(io)?
             .ok_or_else(|| Status::not_found("Blob not found"))?;
+        let end = if limit == 0 {
+            size
+        } else {
+            start.saturating_add(limit).min(size)
+        };
+        self.0.bandwidth.record(
+            &self.0,
+            &opened.org,
+            opened.cache_id,
+            "bazel",
+            end.saturating_sub(start),
+        );
         // Stream zero-copy `Bytes` chunks directly from object storage; only
         // split oversized chunks (e.g. in-memory test store) so each gRPC frame
         // stays well below Tonic's decoding limit.
@@ -594,9 +638,10 @@ impl ByteStream for Cache {
             let name = first.resource_name.clone();
             let ByteStreamResource { instance, digest } =
                 parse_write_resource(&name, owner.is_some())?;
-            let (store, _) = open(&self.0, owner.as_deref(), &instance, &headers, true)
+            let store = open(&self.0, owner.as_deref(), &instance, &headers, true)
                 .await
-                .map_err(status)?;
+                .map_err(status)?
+                .store;
             let size = digest.size_bytes as u64;
             if size > store.max_blob_size() {
                 return Err(Status::invalid_argument(

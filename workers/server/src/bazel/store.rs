@@ -1,6 +1,8 @@
 //! Independent, verified publication per digest. Retention is a soft target:
 //! background approximate LRU never makes uploads wait for quota accounting.
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     io,
     sync::{
         Arc,
@@ -9,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion, path::Path};
@@ -23,8 +25,25 @@ const SESSION_SECONDS: i64 = 3600;
 const CANDIDATES: usize = 32768;
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_ACCESS_WRITES: usize = 32;
+const MAX_CAS_INDEX_CACHE: usize = 4096;
 static READ_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static ACCESS_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Key for the lock-free per-thread immutable CAS index cache.
+/// Includes the `metadata` store pointer (isolating distinct test stores) and
+/// `prefix` (`bazel/{generation}`), so cache resets / generation bumps
+/// auto-invalidate without any shared lock.
+#[derive(Hash, PartialEq, Eq)]
+struct CasIndexKey {
+    store_ptr: usize,
+    prefix: String,
+    digest: String,
+}
+
+thread_local! {
+    static CAS_INDEX_CACHE: RefCell<HashMap<CasIndexKey, Entry>> =
+        RefCell::new(HashMap::new());
+}
 
 /// Lock-free bounded concurrency guard for best-effort access marker writes.
 struct AccessWriteGuard;
@@ -356,6 +375,45 @@ impl Store {
         }
     }
 
+    fn store_ptr(&self) -> usize {
+        Arc::as_ptr(&self.metadata) as *const () as usize
+    }
+
+    fn cached_cas_entry(&self, digest: &str) -> Option<Entry> {
+        let key = CasIndexKey {
+            store_ptr: self.store_ptr(),
+            prefix: self.prefix.clone(),
+            digest: digest.to_owned(),
+        };
+        CAS_INDEX_CACHE.with(|cache| cache.borrow().get(&key).cloned())
+    }
+
+    fn cache_cas_entry(&self, digest: &str, entry: &Entry) {
+        let key = CasIndexKey {
+            store_ptr: self.store_ptr(),
+            prefix: self.prefix.clone(),
+            digest: digest.to_owned(),
+        };
+        CAS_INDEX_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= MAX_CAS_INDEX_CACHE && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, entry.clone());
+        });
+    }
+
+    fn invalidate_cas_entry(&self, digest: &str) {
+        let key = CasIndexKey {
+            store_ptr: self.store_ptr(),
+            prefix: self.prefix.clone(),
+            digest: digest.to_owned(),
+        };
+        CAS_INDEX_CACHE.with(|cache| {
+            cache.borrow_mut().remove(&key);
+        });
+    }
+
     pub async fn read(&self, kind: &str, digest: &str) -> io::Result<Option<StoredObject>> {
         let kind = Kind::parse(kind).ok_or_else(|| invalid("Invalid Bazel digest"))?;
         self.read_kind(kind, digest).await
@@ -379,6 +437,24 @@ impl Store {
                 reader: Box::new(tokio::io::empty()),
             }));
         }
+        if kind == Kind::Cas
+            && let Some(entry) = self.cached_cas_entry(digest)
+        {
+            match self.storage.open(true, &entry.key).await {
+                Ok(object) => {
+                    if object.metadata.size != entry.size {
+                        self.invalidate_cas_entry(digest);
+                        return Err(invalid("Bazel object size mismatch"));
+                    }
+                    self.touch(&entry);
+                    return Ok(Some(object));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.invalidate_cas_entry(digest);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
             return Ok(None);
         };
@@ -389,6 +465,9 @@ impl Store {
         };
         if object.metadata.size != entry.size {
             return Err(invalid("Bazel object size mismatch"));
+        }
+        if kind == Kind::Cas {
+            self.cache_cas_entry(digest, &entry);
         }
         self.touch(&entry);
         Ok(Some(object))
@@ -412,6 +491,24 @@ impl Store {
                 stream: Box::pin(stream::empty()),
             }));
         }
+        if kind == Kind::Cas
+            && let Some(entry) = self.cached_cas_entry(digest)
+        {
+            match self.storage.open_stream(true, &entry.key).await {
+                Ok(object) => {
+                    if object.metadata.size != entry.size {
+                        self.invalidate_cas_entry(digest);
+                        return Err(invalid("Bazel object size mismatch"));
+                    }
+                    self.touch(&entry);
+                    return Ok(Some(object));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.invalidate_cas_entry(digest);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
             return Ok(None);
         };
@@ -422,6 +519,9 @@ impl Store {
         };
         if object.metadata.size != entry.size {
             return Err(invalid("Bazel object size mismatch"));
+        }
+        if kind == Kind::Cas {
+            self.cache_cas_entry(digest, &entry);
         }
         self.touch(&entry);
         Ok(Some(object))
@@ -451,55 +551,88 @@ impl Store {
                 stream: Box::pin(stream::empty()),
             }));
         }
-        let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
-            return Ok(None);
-        };
-        if entry.size != expected_size {
-            return Ok(None);
-        }
-        let end = if limit == 0 {
-            entry.size
+        let mut from_cache = false;
+        let mut entry = if kind == Kind::Cas
+            && let Some(cached) = self.cached_cas_entry(digest)
+        {
+            from_cache = true;
+            cached
         } else {
-            start.saturating_add(limit).min(entry.size)
+            let IndexRecord::Live { entry, .. } = self.entry(&key).await? else {
+                return Ok(None);
+            };
+            if kind == Kind::Cas {
+                self.cache_cas_entry(digest, &entry);
+            }
+            entry
         };
-        if start == end {
-            self.touch(&entry);
-            return Ok(Some(StoredStream {
-                metadata: object_store::ObjectMeta {
-                    location: Path::from(entry.key.as_str()),
-                    last_modified: chrono::DateTime::from_timestamp_millis(entry.accessed)
-                        .unwrap_or_else(Utc::now),
-                    size: entry.size,
-                    e_tag: None,
-                    version: None,
-                },
-                stream: Box::pin(stream::empty()),
-            }));
-        }
-        let object = if start == 0 && end == entry.size {
-            match self.storage.open_stream(true, &entry.key).await {
-                Ok(object) => {
-                    if object.metadata.size != entry.size {
-                        return Err(invalid("Bazel object size mismatch"));
-                    }
-                    object
+        loop {
+            if entry.size != expected_size {
+                if from_cache {
+                    self.invalidate_cas_entry(digest);
+                    from_cache = false;
+                    let IndexRecord::Live { entry: fresh, .. } = self.entry(&key).await? else {
+                        return Ok(None);
+                    };
+                    self.cache_cas_entry(digest, &fresh);
+                    entry = fresh;
+                    continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                return Ok(None);
+            }
+            let end = if limit == 0 {
+                entry.size
+            } else {
+                start.saturating_add(limit).min(entry.size)
+            };
+            if start == end {
+                self.touch(&entry);
+                return Ok(Some(StoredStream {
+                    metadata: object_store::ObjectMeta {
+                        location: Path::from(entry.key.as_str()),
+                        last_modified: chrono::DateTime::from_timestamp_millis(entry.accessed)
+                            .unwrap_or_else(Utc::now),
+                        size: entry.size,
+                        e_tag: None,
+                        version: None,
+                    },
+                    stream: Box::pin(stream::empty()),
+                }));
+            }
+            let opened = if start == 0 && end == entry.size {
+                self.storage.open_stream(true, &entry.key).await.and_then(|object| {
+                    if object.metadata.size != entry.size {
+                        Err(invalid("Bazel object size mismatch"))
+                    } else {
+                        Ok(object)
+                    }
+                })
+            } else {
+                self.storage
+                    .open_stream_range(true, &entry.key, start..end)
+                    .await
+            };
+            match opened {
+                Ok(object) => {
+                    self.touch(&entry);
+                    return Ok(Some(object));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if from_cache {
+                        self.invalidate_cas_entry(digest);
+                        from_cache = false;
+                        let IndexRecord::Live { entry: fresh, .. } = self.entry(&key).await? else {
+                            return Ok(None);
+                        };
+                        self.cache_cas_entry(digest, &fresh);
+                        entry = fresh;
+                        continue;
+                    }
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             }
-        } else {
-            match self
-                .storage
-                .open_stream_range(true, &entry.key, start..end)
-                .await
-            {
-                Ok(object) => object,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            }
-        };
-        self.touch(&entry);
-        Ok(Some(object))
+        }
     }
 
     pub async fn stat(
@@ -581,13 +714,7 @@ impl Store {
             kind.as_str(),
             uuid::Uuid::now_v7()
         );
-        let hash = tokio::time::timeout(
-            Duration::from_secs(SESSION_SECONDS as u64),
-            self.storage.write_body(true, &key, body, size),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Upload expired"))?
-        .map_err(|error| {
+        let map_upload_error = |error: crate::error::ApiError| {
             io::Error::new(
                 if error.status.is_client_error() {
                     io::ErrorKind::InvalidData
@@ -598,14 +725,32 @@ impl Store {
                 },
                 error.message,
             )
-        })?;
-        if kind == Kind::Cas && hash != digest {
-            // No pointer can refer to a failed verification. An ambiguous object
-            // completion is still found by the independent orphan sweep.
-            self.storage.delete(true, &key).await?;
-            return Err(invalid("Bazel digest mismatch"));
+        };
+        if kind == Kind::Cas {
+            let hash = tokio::time::timeout(
+                Duration::from_secs(SESSION_SECONDS as u64),
+                self.storage.write_body(true, &key, body, size),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Upload expired"))?
+            .map_err(map_upload_error)?;
+            if hash != digest {
+                // No pointer can refer to a failed verification. An ambiguous object
+                // completion is still found by the independent orphan sweep.
+                self.storage.delete(true, &key).await?;
+                return Err(invalid("Bazel digest mismatch"));
+            }
+        } else {
+            // Action results are keyed by action digest, not content SHA-256.
+            tokio::time::timeout(
+                Duration::from_secs(SESSION_SECONDS as u64),
+                self.storage.write_body_unhashed(true, &key, body, size),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Upload expired"))?
+            .map_err(map_upload_error)?;
         }
-        self.publish(index, key, size).await
+        self.publish(kind, digest, index, key, size).await
     }
 
     // The receive buffer already owns its memory reservation. Move both into
@@ -631,7 +776,7 @@ impl Store {
         })
         .await
         .map_err(io::Error::other)??;
-        self.publish(index, key, size).await
+        self.publish(Kind::Cas, digest, index, key, size).await
     }
 
     fn verified_candidate(&self, digest: &str, bytes: &[u8]) -> io::Result<String> {
@@ -645,8 +790,15 @@ impl Store {
         ))
     }
 
-    async fn publish(&self, index: Path, key: String, size: u64) -> io::Result<()> {
-        let receipt = key.replace("/objects/", "/published/");
+    async fn publish(
+        &self,
+        kind: Kind,
+        digest: &str,
+        index: Path,
+        key: String,
+        size: u64,
+    ) -> io::Result<()> {
+        let receipt = Path::from(key.replace("/objects/", "/published/"));
         let entry = Entry {
             key,
             size,
@@ -661,8 +813,16 @@ impl Store {
                 .await
                 .map_err(storage_error)
         };
-        let put_receipt = self.storage.put(true, &receipt, &[]);
+        let put_receipt = async {
+            self.metadata
+                .put(&receipt, Bytes::new().into())
+                .await
+                .map_err(storage_error)
+        };
         tokio::try_join!(put_index, put_receipt)?;
+        if kind == Kind::Cas {
+            self.cache_cas_entry(digest, &entry);
+        }
         Ok(())
     }
 
@@ -767,6 +927,12 @@ impl Store {
                 .await
             {
                 Ok(_) => {
+                    if let Some(digest) = path
+                        .as_ref()
+                        .strip_prefix(&format!("{}/index/cas/", self.prefix))
+                    {
+                        self.invalidate_cas_entry(digest);
+                    }
                     self.storage.delete(true, path.as_ref()).await?;
                     self.storage.delete(true, &entry.key).await?;
                     self.storage
@@ -1054,7 +1220,7 @@ impl Store {
             return Err(invalid("Bazel digest mismatch"));
         }
         if received == size && finished.load(Ordering::Relaxed) {
-            self.publish(index, key, size).await?;
+            self.publish(Kind::Cas, digest, index, key, size).await?;
         } else {
             // CAS only arbitrates competing updates to this upload ID, never
             // publication or another user's progress. Retain old prefixes for
@@ -1084,7 +1250,13 @@ impl Store {
                 // saved. It needs no sealing or payload transfer. upload_status
                 // observes completion through the published index.
                 return self
-                    .publish(self.entry_key(Kind::Cas, digest)?, candidate_key, size)
+                    .publish(
+                        Kind::Cas,
+                        digest,
+                        self.entry_key(Kind::Cas, digest)?,
+                        candidate_key,
+                        size,
+                    )
                     .await;
             }
             FinishPlan::Assemble {

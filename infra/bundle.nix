@@ -39,6 +39,7 @@ let
       fastcgi_temp_path $RUNTIME_DIRECTORY/fastcgi;
       uwsgi_temp_path $RUNTIME_DIRECTORY/uwsgi;
       scgi_temp_path $RUNTIME_DIRECTORY/scgi;
+      proxy_cache_path $RUNTIME_DIRECTORY/cache levels=1:2 keys_zone=meta:2m max_size=10m inactive=5m use_temp_path=off;
       client_max_body_size 0;
       client_body_timeout 300s;
       send_timeout 300s;
@@ -74,6 +75,32 @@ let
           grpc_connect_timeout 5s;
           grpc_read_timeout 300s;
           grpc_send_timeout 300s;
+        }
+        location ~ ^/[^/]+/(nix-cache-info|[0-9a-z]{32}\.narinfo)$ {
+          proxy_pass http://snowstead;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_set_header Host \$host;
+          proxy_set_header X-Forwarded-For \$remote_addr;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_request_buffering off;
+          proxy_buffering on;
+          proxy_buffer_size 16k;
+          proxy_buffers 8 16k;
+          proxy_cache meta;
+          proxy_cache_key "\$scheme\$host\$request_uri";
+          proxy_cache_methods GET HEAD;
+          proxy_cache_bypass \$http_authorization \$http_cookie;
+          proxy_no_cache \$http_authorization \$http_cookie;
+          proxy_cache_valid 200 10s;
+          proxy_cache_valid 404 5s;
+          proxy_cache_lock on;
+          proxy_cache_lock_timeout 5s;
+          proxy_cache_use_stale updating;
+          add_header X-Snowstead-Proxy-Cache \$upstream_cache_status always;
+          proxy_connect_timeout 5s;
+          proxy_read_timeout 300s;
+          proxy_send_timeout 300s;
         }
         location / {
           proxy_pass http://snowstead;

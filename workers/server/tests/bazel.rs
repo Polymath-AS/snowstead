@@ -2238,3 +2238,107 @@ async fn a_lowered_capacity_evicts_without_waiting_for_the_fallback(pool: PgPool
     assert_eq!(server.requests(&untouched), before);
     server.stop().await;
 }
+
+#[sqlx::test(migrator = "snowstead_server::migrations::MIGRATOR")]
+async fn downloads_record_bazel_bandwidth(pool: PgPool) {
+    let token = seed(&pool).await;
+    let state = AppState::new(
+        pool.clone(),
+        Config::default(),
+        common::storage(),
+        reqwest::Client::new(),
+    )
+    .unwrap();
+    let app = router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let host = Host { url, token, task };
+    let http = reqwest::Client::new();
+    let payload = b"twelve bytes";
+    let blob = digest(payload);
+    let path = format!("{}/_api/v1/bazel/alpha/private/cas/{}", host.url, blob.hash);
+    assert_eq!(
+        http.put(&path)
+            .bearer_auth(&host.token)
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    // HEAD must not record bandwidth.
+    assert_eq!(
+        http.head(&path)
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // HTTP GET records 12 bytes.
+    assert_eq!(
+        http.get(&path)
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        payload
+    );
+    // gRPC ranged ByteStream::read records 5 bytes; BatchReadBlobs records 12 bytes.
+    let channel = Channel::from_shared(host.url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut bytestream = byte_stream_client::ByteStreamClient::new(channel.clone());
+    let mut stream = bytestream
+        .read(authorized(
+            ReadRequest {
+                resource_name: format!("alpha/private/blobs/{}/{}", blob.hash, blob.size_bytes),
+                read_offset: 2,
+                read_limit: 5,
+            },
+            &host,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut range = Vec::new();
+    while let Some(part) = stream.message().await.unwrap() {
+        range.extend(part.data);
+    }
+    assert_eq!(range, b"elve ");
+    let mut cas = content_addressable_storage_client::ContentAddressableStorageClient::new(channel);
+    let batch = cas
+        .batch_read_blobs(authorized(
+            BatchReadBlobsRequest {
+                instance_name: "alpha/private".into(),
+                digests: vec![blob],
+                ..Default::default()
+            },
+            &host,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch.responses[0].data, payload);
+
+    state.finish_background().await;
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(bytes), 0)::bigint FROM bandwidth_daily \
+         WHERE org_id = 'bazel-org' AND product = 'bazel'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, (payload.len() + 5 + payload.len()) as i64);
+}
