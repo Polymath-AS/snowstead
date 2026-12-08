@@ -126,11 +126,45 @@ use crate::{
     maintenance, management, protocol_policy, storage,
 };
 
+/// Round-robin collection of dedicated read-replica pools shared across
+/// cloned `AppState` handles.
+#[derive(Clone, Default)]
+struct ReadPools {
+    pools: Arc<[PgPool]>,
+    next: Arc<AtomicUsize>,
+}
+
+impl ReadPools {
+    fn new(pools: Vec<PgPool>) -> Self {
+        Self {
+            pools: pools.into(),
+            next: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn next(&self) -> Option<&PgPool> {
+        match self.pools.len() {
+            0 => None,
+            1 => Some(&self.pools[0]),
+            len => {
+                let index = self.next.fetch_add(1, Ordering::Relaxed) % len;
+                Some(&self.pools[index])
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[PgPool] {
+        &self.pools
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) pool: PgPool,
     /// Pool for explicitly stale-tolerant reads; shares the primary by default.
     pub read_pool: PgPool,
+    read_pools: ReadPools,
+    has_read_replica: bool,
     pub(crate) config: Arc<Config>,
     pub(crate) http: reqwest::Client,
     pub(crate) tasks: TaskTracker,
@@ -155,6 +189,10 @@ pub struct AppState {
     pub(crate) bandwidth: Arc<crate::cache::BandwidthMeter>,
     /// Lock-free coalescing flusher for API token `last_used_at` telemetry.
     pub(crate) token_uses: Arc<crate::auth::TokenUseMeter>,
+    /// Lock-free coalescing flusher for Nix `published_paths.last_accessed_at` telemetry.
+    pub(crate) nix_accesses: Arc<crate::reads::NixAccessMeter>,
+    /// Lock-free coalescing flusher for Go/sccache `last_accessed_at` telemetry.
+    pub(crate) artifact_accesses: Arc<crate::artifacts::ArtifactAccessMeter>,
     /// Single-flight background compactor for `nix_cache_usage_deltas`.
     pub(crate) totals: Arc<crate::cache::TotalsCompactor>,
     /// How long an idle worker sleeps before it looks without being woken.
@@ -190,12 +228,16 @@ impl AppState {
         Ok(Self {
             cdn: None,
             read_pool: pool.clone(),
+            read_pools: ReadPools::default(),
+            has_read_replica: false,
             evictions: Arc::default(),
             finalizations: Arc::default(),
             publications: Arc::default(),
             bazel: Arc::default(),
             bandwidth: Arc::default(),
             token_uses: Arc::default(),
+            nix_accesses: Arc::default(),
+            artifact_accesses: Arc::default(),
             totals: Arc::default(),
             idle_period: crate::wake::FALLBACK,
             pool,
@@ -265,6 +307,35 @@ impl AppState {
     /// Token cancelled when `finish_background` begins draining tracked tasks.
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
         self.finalization_stop.clone()
+    }
+
+    /// Select a read pool, round-robining across configured read replicas and
+    /// falling back to `read_pool` (primary by default) when none are set.
+    pub fn read_pool(&self) -> &PgPool {
+        self.read_pools.next().unwrap_or(&self.read_pool)
+    }
+
+    /// Whether dedicated read replica pool(s) are configured on this state.
+    pub fn has_read_replica(&self) -> bool {
+        self.has_read_replica
+    }
+
+    /// Configure one or more dedicated read replica pools for round-robin reads.
+    pub fn set_read_pools(&mut self, pools: Vec<PgPool>) {
+        if pools.is_empty() {
+            self.pin_reads_to_primary();
+            return;
+        }
+        self.read_pool = pools[0].clone();
+        self.read_pools = ReadPools::new(pools);
+        self.has_read_replica = true;
+    }
+
+    /// Pin all read-pool queries on this state handle back to the primary pool.
+    pub fn pin_reads_to_primary(&mut self) {
+        self.read_pool = self.pool.clone();
+        self.read_pools = ReadPools::default();
+        self.has_read_replica = false;
     }
 
     /// Stop discovery, then finish tracked work without closing shared SQL.
@@ -360,6 +431,9 @@ pub async fn serve_router(
     let served = serve_http(listener, routes, shutdown).await;
     retry_stop.cancel();
     state.finish_background().await;
+    for pool in state.read_pools.as_slice() {
+        pool.close().await;
+    }
     state.read_pool.close().await;
     state.pool.close().await;
     served
@@ -636,5 +710,58 @@ mod tests {
             send(Some("99")).await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn read_pools_round_robin_and_pin_to_primary() {
+        let mut state = state();
+        assert!(!state.has_read_replica());
+        assert_eq!(state.read_pool().connect_options().get_host(), "localhost");
+
+        let replica = |host: &str| {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(&format!("postgres://{host}/unused"))
+                .unwrap()
+        };
+        state.set_read_pools(vec![
+            replica("replica-1.test"),
+            replica("replica-2.test"),
+            replica("replica-3.test"),
+        ]);
+        assert!(state.has_read_replica());
+        assert_eq!(
+            state.read_pool.connect_options().get_host(),
+            "replica-1.test"
+        );
+
+        let mut cloned = state.clone();
+        let observed: Vec<String> = [
+            state.read_pool(),
+            cloned.read_pool(),
+            state.read_pool(),
+            cloned.read_pool(),
+            state.read_pool(),
+            cloned.read_pool(),
+        ]
+        .into_iter()
+        .map(|pool| pool.connect_options().get_host().to_owned())
+        .collect();
+        assert_eq!(
+            observed,
+            vec![
+                "replica-1.test",
+                "replica-2.test",
+                "replica-3.test",
+                "replica-1.test",
+                "replica-2.test",
+                "replica-3.test",
+            ]
+        );
+
+        cloned.pin_reads_to_primary();
+        assert!(!cloned.has_read_replica());
+        assert_eq!(cloned.read_pool().connect_options().get_host(), "localhost");
+        assert_eq!(cloned.read_pool.connect_options().get_host(), "localhost");
+        assert!(state.has_read_replica());
     }
 }

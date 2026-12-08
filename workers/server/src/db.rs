@@ -126,7 +126,7 @@ pub(crate) async fn begin_read(
 
 /// A coherent reporting snapshot on the read pool. It takes no row locks.
 pub(crate) async fn view(state: &crate::AppState) -> Result<Transaction, ApiError> {
-    let pool = state.read_pool.clone();
+    let pool = state.read_pool().clone();
     let tasks = state.tasks.clone();
     state
         .tasks

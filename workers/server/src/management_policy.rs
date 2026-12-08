@@ -1465,7 +1465,7 @@ async fn eviction(
     }) {
         return Err(bad("Invalid recentCursor"));
     }
-    let mut tx = state.read_pool.begin().await?;
+    let mut tx = state.read_pool().begin().await?;
     sqlx::query!(
         r#"
         SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY

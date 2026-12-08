@@ -11,37 +11,100 @@ pub(super) async fn enqueue_finalizations(
     inputs: Vec<Receipt>,
     options: Finalization,
 ) -> Result<UploadResults, ApiError> {
+    let session_ids: Vec<String> = inputs
+        .iter()
+        .map(|input| input.session_id.clone())
+        .collect();
+    let loaded: HashMap<String, Session> = if session_ids.is_empty() {
+        HashMap::new()
+    } else {
+        load_session_rows(&state.pool, &session_ids, identity)
+            .await?
+            .into_iter()
+            .map(|session| (session.id.clone(), session))
+            .collect()
+    };
     let mut batches = HashMap::<(String, Option<String>), String>::new();
-    let mut results = Vec::with_capacity(inputs.len());
+    let mut batch_ids = Vec::new();
+    let mut batch_org_ids = Vec::new();
+    let mut batch_session_ids = Vec::new();
+    let mut batch_job_ids: Vec<Option<String>> = Vec::new();
+    let mut staged = Vec::with_capacity(inputs.len());
     for (ordinal, input) in inputs.into_iter().enumerate() {
         let id = input.session_id.clone();
-        let accepted = async {
-            let session = load(&state.pool, &id, identity).await?;
-            options.validate(&session)?;
+        let validated = (|| -> Result<(String, usize, Receipt), ApiError> {
+            let session = loaded.get(&id).ok_or_else(|| error(404, "Not found"))?;
+            authorize_session(
+                identity,
+                &session.org_id,
+                session.cache_id,
+                &session.name,
+                session.job_authorized,
+            )?;
+            options.validate(session)?;
             let group = (session.org_id.clone(), session.push_job_id.clone());
             let batch = match batches.get(&group) {
                 Some(batch) => batch.clone(),
                 None => {
                     let batch = uuid::Uuid::now_v7().to_string();
-                    let token = match identity { Identity::ApiToken(token) => Some(token), _ => None };
-                    sqlx::query(
-                        "INSERT INTO upload_finalization_batches(id,org_id,actor,token_jti,shared_generation,prepare_only,expires_at,job_id,grant_generation) \
-                         VALUES($1,$2,$3,$4,$5,$6,LEAST((SELECT expires_at FROM upload_sessions WHERE id=$8),to_timestamp($7::double precision)), \
-                         $9,(SELECT grant_generation FROM push_jobs WHERE id=$9))",
-                    ).bind(&batch).bind(&session.org_id).bind(identity.actor())
-                        .bind(token.map(|t| t.id.as_str()))
-                        .bind(if token.is_none() { shared_generation(state) } else { None })
-                        .bind(options.prepare_only).bind(token.and_then(|t| t.expires_at.map(|at| at.timestamp() as f64)))
-                        .bind(&session.id)
-                        .bind(&session.push_job_id)
-                        .execute(&state.pool).await?;
+                    batch_ids.push(batch.clone());
+                    batch_org_ids.push(session.org_id.clone());
+                    batch_session_ids.push(session.id.clone());
+                    batch_job_ids.push(session.push_job_id.clone());
                     batches.insert(group, batch.clone());
                     batch
                 }
             };
-            seal(state, identity, &session, &input, None, Some((&batch, ordinal, options.prepare_only))).await?;
-            Ok::<_, ApiError>(())
-        }.await;
+            Ok((batch, ordinal, input))
+        })();
+        staged.push((id, validated));
+    }
+    if !batch_ids.is_empty() {
+        let token = match identity {
+            Identity::ApiToken(token) => Some(token),
+            _ => None,
+        };
+        sqlx::query(
+            "INSERT INTO upload_finalization_batches(id,org_id,actor,token_jti,shared_generation,prepare_only,expires_at,job_id,grant_generation) \
+             SELECT v.id,v.org_id,$5,$6,$7,$8,\
+             LEAST((SELECT expires_at FROM upload_sessions WHERE id=v.session_id),to_timestamp($9::double precision)),\
+             v.job_id,(SELECT grant_generation FROM push_jobs WHERE id=v.job_id) \
+             FROM UNNEST($1::text[],$2::text[],$3::text[],$4::text[]) AS v(id,org_id,session_id,job_id)",
+        )
+        .bind(&batch_ids)
+        .bind(&batch_org_ids)
+        .bind(&batch_session_ids)
+        .bind(&batch_job_ids)
+        .bind(identity.actor())
+        .bind(token.map(|t| t.id.as_str()))
+        .bind(if token.is_none() {
+            shared_generation(state)
+        } else {
+            None
+        })
+        .bind(options.prepare_only)
+        .bind(token.and_then(|t| t.expires_at.map(|at| at.timestamp() as f64)))
+        .execute(&state.pool)
+        .await?;
+    }
+    let mut results = Vec::with_capacity(staged.len());
+    for (id, item) in staged {
+        let accepted = match item {
+            Ok((batch, ordinal, input)) => {
+                let session = &loaded[&id];
+                seal(
+                    state,
+                    identity,
+                    session,
+                    &input,
+                    None,
+                    Some((&batch, ordinal, options.prepare_only)),
+                )
+                .await
+                .map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
         results.push(match accepted {
             Ok(()) => UploadResult::pending(&id, UploadStage::Queued),
             Err(error) => UploadResult::failed(&id, error.status.as_u16(), &error.message),
@@ -397,6 +460,8 @@ async fn turn(state: &AppState, after: &mut String) -> Result<Turn, ApiError> {
     }
     let mut retry = false;
     let mut category = "none";
+    let mut settled_ids = Vec::new();
+    let mut settled_results = Vec::new();
     for (id, result) in ids.iter().zip(results) {
         let Some(result) = result else {
             retry = true;
@@ -420,11 +485,23 @@ async fn turn(state: &AppState, after: &mut String) -> Result<Turn, ApiError> {
             retry = true;
             continue;
         }
+        settled_ids.push(id.as_str());
+        settled_results.push(sqlx::types::Json(result));
+    }
+    if !settled_ids.is_empty() {
         // Each write still requires the claim, so a result computed under a
         // replaced grant is never written back over a reset.
-        sqlx::query("UPDATE upload_finalizations f SET result=$2 FROM upload_finalization_batches b \
-            WHERE f.session_id=$1 AND f.batch_id=$3 AND f.result IS NULL AND b.id=f.batch_id AND b.work_id=$4")
-            .bind(id).bind(sqlx::types::Json(&result)).bind(&work.id).bind(&claim).execute(&mut *tx).await?;
+        sqlx::query(
+            "UPDATE upload_finalizations f SET result=v.result \
+             FROM UNNEST($1::text[],$2::jsonb[]) AS v(id,result), upload_finalization_batches b \
+             WHERE f.session_id=v.id AND f.batch_id=$3 AND f.result IS NULL AND b.id=f.batch_id AND b.work_id=$4",
+        )
+        .bind(&settled_ids)
+        .bind(&settled_results)
+        .bind(&work.id)
+        .bind(&claim)
+        .execute(&mut *tx)
+        .await?;
     }
     // Capacity retries may requeue another member after this claim read its
     // receipts. The batch row is held here, so inspect all remaining work

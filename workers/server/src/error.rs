@@ -30,9 +30,18 @@ impl ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
-        if matches!(error, sqlx::Error::PoolTimedOut)
-            || matches!(&error, sqlx::Error::Database(e) if matches!(e.code().as_deref(), Some("55P03" | "40P01" | "40001")))
-        {
+        let busy_reason = match &error {
+            sqlx::Error::PoolTimedOut => Some("pool_timeout"),
+            sqlx::Error::Database(e) => match e.code().as_deref() {
+                Some("55P03") => Some("lock_timeout"),
+                Some("40P01") => Some("deadlock"),
+                Some("40001") => Some("serialization_failure"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(reason) = busy_reason {
+            tracing::warn!(reason, "Database busy; returning 503");
             return Self::new(StatusCode::SERVICE_UNAVAILABLE, "Database busy; retry").header(
                 axum::http::header::RETRY_AFTER,
                 HeaderValue::from_static("1"),

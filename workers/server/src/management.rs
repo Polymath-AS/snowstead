@@ -67,6 +67,30 @@ async fn set_cache_info(tx: &mut crate::db::Transaction, path: &str) -> Result<(
     Ok(())
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+async fn set_cache_infos(
+    tx: &mut crate::db::Transaction,
+    slug: &str,
+    names: &[String],
+) -> Result<(), ApiError> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<String> = names
+        .iter()
+        .map(|name| format!("{}/nix-cache-info", path(slug, name)))
+        .collect();
+    sqlx::query(
+        "INSERT INTO object_cleanup (is_private, key) \
+         SELECT FALSE, k FROM UNNEST($1::text[]) AS k \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(keys)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Org {
@@ -623,7 +647,7 @@ async fn global_overview(State(state): State<AppState>) -> Result<Response, ApiE
         "#
         )
         // Reporting totals may lag; authorization and mutations use primary.
-        .fetch_one(&state.read_pool),
+        .fetch_one(state.read_pool()),
         label = "management.global_overview_sql"
     )
     .await?;
@@ -757,7 +781,7 @@ async fn org_response(
         "#,
             id
         )
-        .fetch_one(&state.read_pool),
+        .fetch_one(state.read_pool()),
         label = "management.org_usage_sql"
     );
     let caches = async {
@@ -769,7 +793,7 @@ async fn org_response(
     };
     let (usage, served, caches) = tokio::try_join!(
         async { usage.await.map_err(ApiError::from) },
-        bandwidth(&state.read_pool, Some(id), None),
+        bandwidth(state.read_pool(), Some(id), None),
         caches,
     )?;
     result["used"] = json!(usage.used);
@@ -905,7 +929,7 @@ async fn cache_summaries(
         "#,
         scope,
         name
-    ).fetch_all(&state.read_pool), label = "management.cache_summaries_sql").await?;
+    ).fetch_all(state.read_pool()), label = "management.cache_summaries_sql").await?;
     rows.iter()
         .map(|text| serde_json::from_str(text).map_err(|_| internal()))
         .collect()
@@ -959,7 +983,7 @@ async fn get_cache(
         "#,
         cache.id
     )
-    .fetch_all(&state.read_pool)
+    .fetch_all(state.read_pool())
     .await?;
     result["recentPaths"] = Value::Array(
         rows.iter()
@@ -1140,9 +1164,7 @@ async fn put_org(
         )
         .fetch_all(&mut *tx)
         .await?;
-        for name in names {
-            set_cache_info(&mut tx, &path(&slug, &name)).await?;
-        }
+        set_cache_infos(&mut tx, &slug, &names).await?;
     }
     if let Err(err) = sqlx::query!(
         r#"
@@ -1268,37 +1290,31 @@ async fn create_cache(
         label = "management.create_cache_pool_begin"
     )
     .await?;
-    let policy: Option<(String, bool)> =
-        sqlx::query_as("SELECT slug, private_caches FROM orgs WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let (slug, allowed) =
-        policy.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no org {id}")))?;
-    let existing: Option<(i32, bool)> =
-        sqlx::query_as("SELECT id, is_public FROM caches WHERE org_id = $1 AND name = $2")
-            .bind(id)
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let old_protocols: Vec<Protocol> = if let Some((cache_id, _)) = &existing {
-        sqlx::query_scalar!(
-            r#"
-            SELECT protocol
-            FROM cache_protocols
-            WHERE cache_id = $1
-            ORDER BY protocol DESC
-            "#,
-            cache_id
-        )
-        .fetch_all(&mut *tx)
-        .await?
+    let row: Option<(
+        String,
+        bool,
+        Option<i64>,
+        Option<i32>,
+        Option<bool>,
+        Vec<String>,
+    )> = sqlx::query_as(
+        "SELECT o.slug, o.private_caches, o.storage_limit, c.id, c.is_public, \
+         COALESCE(ARRAY(SELECT p.protocol FROM cache_protocols p WHERE p.cache_id = c.id ORDER BY p.protocol DESC), '{}'::text[]) \
+         FROM orgs o \
+         LEFT JOIN caches c ON c.org_id = o.id AND c.name = $2 \
+         WHERE o.id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (slug, allowed, storage_limit, existing_id, existing_public, raw_protocols) =
+        row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no org {id}")))?;
+    let existing = existing_id.zip(existing_public);
+    let old_protocols: Vec<Protocol> = raw_protocols
         .iter()
         .map(|p| Protocol::parse(p).expect("cache_protocols admits only known protocols"))
-        .collect()
-    } else {
-        Vec::new()
-    };
+        .collect();
     let protocols = requested
         .or_else(|| existing.as_ref().map(|_| old_protocols.clone()))
         .ok_or_else(unknown_protocol)?;
@@ -1453,15 +1469,13 @@ async fn create_cache(
     if protocols.contains(&Protocol::Bazel)
         && (!old_protocols.contains(&Protocol::Bazel) || raw.get("bazelCapacity").is_some())
     {
-        let limit: Option<i64> = sqlx::query_scalar("SELECT storage_limit FROM orgs WHERE id=$1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
         let allocation = match raw.get("bazelCapacity") {
             Some(value) => integer(value)
                 .filter(|size| *size >= 0)
                 .ok_or_else(|| bad("bazelCapacity must be a nonnegative byte count"))?,
-            None => limit.unwrap_or(1024 * 1024 * 1024).min(1024 * 1024 * 1024),
+            None => storage_limit
+                .unwrap_or(1024 * 1024 * 1024)
+                .min(1024 * 1024 * 1024),
         };
         sqlx::query("INSERT INTO bazel_caches(cache_id, generation, capacity) VALUES ($1,$2,$3) ON CONFLICT(cache_id) DO UPDATE SET capacity=EXCLUDED.capacity")
             .bind(cache)
@@ -1611,9 +1625,7 @@ async fn move_slug(
     )
     .fetch_all(&mut *tx)
     .await?;
-    for name in names {
-        set_cache_info(&mut tx, &path(&from, &name)).await?;
-    }
+    set_cache_infos(&mut tx, &from, &names).await?;
     sqlx::query("UPDATE orgs SET moving_from = NULL WHERE id = $1 AND moving_from = $2")
         .bind(id)
         .bind(&from)

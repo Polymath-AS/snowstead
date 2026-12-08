@@ -283,7 +283,11 @@ pub async fn connect_pool(
         // and then reconnects to restore the minimum. A short timeout therefore
         // costs a TLS handshake and login per warm connection per period while
         // nothing is happening. Ten minutes still returns burst capacity.
-        .idle_timeout(Duration::from_secs(600));
+        .idle_timeout(Duration::from_secs(600))
+        // Recycle connections periodically so pools behind a single
+        // load-balanced replica hostname rebalance across replicas instead of
+        // staying pinned for sqlx's 30-minute default.
+        .max_lifetime(Duration::from_secs(300));
     #[cfg(feature = "observability")]
     let options = if crate::observability::enabled() {
         options.acquire_time_level(log::LevelFilter::Debug)

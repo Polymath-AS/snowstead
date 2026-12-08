@@ -1,7 +1,10 @@
 use std::{
+    cell::UnsafeCell,
+    collections::BTreeSet,
     io,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
+use tokio::sync::mpsc;
 
 use axum::{
     body::Body,
@@ -30,56 +33,113 @@ const EDGE_TTL: &str = "max-age=3600";
 /// keep; it forces `no-store` on everything else.
 #[derive(Clone, Copy)]
 pub(crate) struct EdgeCacheable;
-const MAX_ACCESS_WRITES: usize = 32;
-static ACCESS_WRITES: AtomicUsize = AtomicUsize::new(0);
 
-struct AccessWriteGuard;
+/// Lock-free coalescing flusher for Nix `published_paths.last_accessed_at` telemetry.
+/// Keeps best-effort LRU stamps to at most one database connection so mass-query
+/// `.narinfo` bursts never starve the primary pool.
+pub(crate) struct NixAccessMeter {
+    tx: mpsc::Sender<(i32, String)>,
+    rx: UnsafeCell<Option<mpsc::Receiver<(i32, String)>>>,
+    started: AtomicBool,
+}
 
-impl AccessWriteGuard {
-    fn try_acquire() -> Option<Self> {
-        ACCESS_WRITES
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_ACCESS_WRITES).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self)
+// SAFETY: `rx` is only ever taken once by the single winner of
+// `started.compare_exchange(false, true, AcqRel, Acquire)`.
+unsafe impl Sync for NixAccessMeter {}
+
+impl Default for NixAccessMeter {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(4096);
+        Self {
+            tx,
+            rx: UnsafeCell::new(Some(rx)),
+            started: AtomicBool::new(false),
+        }
     }
 }
 
-impl Drop for AccessWriteGuard {
-    fn drop(&mut self) {
-        ACCESS_WRITES.fetch_sub(1, Ordering::Release);
+impl NixAccessMeter {
+    pub(crate) fn record(&self, state: &AppState, cache: i32, hash: &str) {
+        let _ = self.tx.try_send((cache, hash.to_owned()));
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: We won the one-time `started` transition.
+            let rx = unsafe { (*self.rx.get()).take() };
+            if let Some(rx) = rx {
+                let owned = state.clone();
+                state.tasks.spawn(async move {
+                    drain_nix_accesses(owned, rx).await;
+                });
+            }
+        }
+    }
+}
+
+async fn flush_nix_accesses(pool: &sqlx::PgPool, batch: BTreeSet<(i32, String)>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut caches = Vec::with_capacity(batch.len());
+    let mut hashes = Vec::with_capacity(batch.len());
+    for (cache, hash) in batch {
+        caches.push(cache);
+        hashes.push(hash);
+    }
+    if sqlx::query(
+        "UPDATE published_paths p \
+         SET last_accessed_at = NOW() \
+         FROM UNNEST($1::int[], $2::text[]) AS v(cache_id, store_path_hash) \
+         WHERE p.cache_id = v.cache_id \
+             AND p.store_path_hash = v.store_path_hash \
+             AND (p.last_accessed_at IS NULL OR p.last_accessed_at < NOW() - INTERVAL '5 minutes')",
+    )
+    .bind(&caches)
+    .bind(&hashes)
+    .execute(pool)
+    .await
+    .is_err()
+    {
+        tracing::warn!("Recording Nix access failed");
+    }
+}
+
+async fn drain_nix_accesses(state: AppState, mut rx: mpsc::Receiver<(i32, String)>) {
+    let stop = state.shutdown_token();
+    loop {
+        let first = tokio::select! {
+            biased;
+            item = rx.recv() => match item {
+                Some(pair) => pair,
+                None => break,
+            },
+            _ = stop.cancelled() => {
+                if let Ok(pair) = rx.try_recv() {
+                    let mut set = BTreeSet::new();
+                    set.insert(pair);
+                    while let Ok(next) = rx.try_recv() {
+                        set.insert(next);
+                    }
+                    flush_nix_accesses(&state.pool, set).await;
+                }
+                break;
+            }
+        };
+        let mut set = BTreeSet::new();
+        set.insert(first);
+        while let Ok(next) = rx.try_recv() {
+            set.insert(next);
+        }
+        flush_nix_accesses(&state.pool, set).await;
     }
 }
 
 /// Stamp a publication the narinfo read found due. Readers skip this round
-/// trip while the stamp is fresh; lock-free predicate update avoids row locks.
+/// trip while the stamp is fresh; batched flushing keeps telemetry off the pool.
 fn record_access(state: &AppState, cache: i32, hash: &str) {
-    // LRU telemetry is best-effort, not part of delivering bytes. Bound tasks
-    // rather than growing a per-path map or queue behind the database pool.
-    let Some(guard) = AccessWriteGuard::try_acquire() else {
-        return;
-    };
-    let owned = state.clone();
-    let hash = hash.to_owned();
-    state.tasks.spawn(async move {
-        let _guard = guard;
-        if sqlx::query(
-            "UPDATE published_paths \
-             SET last_accessed_at = NOW() \
-             WHERE cache_id = $1 \
-                 AND store_path_hash = $2 \
-                 AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')",
-        )
-        .bind(cache)
-        .bind(hash)
-        .execute(&owned.pool)
-        .await
-        .is_err()
-        {
-            tracing::warn!("Recording Nix access failed");
-        }
-    });
+    state.nix_accesses.record(state, cache, hash);
 }
 
 /// Count an admitted private transfer at its start, for its full size.
@@ -212,30 +272,10 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
         }
         // A public object left behind by a withdrawal never becomes an
         // unscoped way to read a private cache's content.
-        let key = sqlx::query_scalar::<_, Option<String>>(
-            r#"
-                SELECT COALESCE(b.public_key, CASE WHEN b.r2_key NOT LIKE '%/objects/%'
-                    THEN 'nar/' || b.file_hash || '/' || b.compression || '.nar' END)
-                FROM published_paths p
-                JOIN blob_objects b ON b.id = p.blob_object_id
-                JOIN caches c ON c.id = p.cache_id
-                WHERE c.is_public
-                    AND b.file_hash = $1
-                    AND b.compression = $2
-                    AND EXISTS (
-                        SELECT 1
-                        FROM cache_protocols cp
-                        WHERE cp.cache_id = c.id
-                            AND cp.protocol = 'nix'
-                    )
-                LIMIT 1
-            "#,
-        )
-        .bind(hash)
-        .bind(compression)
-        .fetch_optional(&state.pool)
-        .await?
-        .flatten();
+        let mut key = unscoped_public_nar_on(state.read_pool(), hash, compression).await?;
+        if key.is_none() && state.has_read_replica() {
+            key = unscoped_public_nar_on(&state.pool, hash, compression).await?;
+        }
         let Some(key) = key else {
             return Ok(missing(false));
         };
@@ -386,9 +426,58 @@ pub async fn handle(State(state): State<AppState>, request: Request) -> Result<R
     }
 }
 
+async fn unscoped_public_nar_on(
+    pool: &sqlx::PgPool,
+    hash: &str,
+    compression: &str,
+) -> Result<Option<String>, ApiError> {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        r#"
+            SELECT COALESCE(b.public_key, CASE WHEN b.r2_key NOT LIKE '%/objects/%'
+                THEN 'nar/' || b.file_hash || '/' || b.compression || '.nar' END)
+            FROM published_paths p
+            JOIN blob_objects b ON b.id = p.blob_object_id
+            JOIN caches c ON c.id = p.cache_id
+            WHERE c.is_public
+                AND b.file_hash = $1
+                AND b.compression = $2
+                AND EXISTS (
+                    SELECT 1
+                    FROM cache_protocols cp
+                    WHERE cp.cache_id = c.id
+                        AND cp.protocol = 'nix'
+                )
+            LIMIT 1
+        "#,
+    )
+    .bind(hash)
+    .bind(compression)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(key)
+}
+
 /// Admit a scoped Nix cache, reading the narinfo publication when one is named.
 async fn scoped_cache(
     state: &AppState,
+    name: &str,
+    slug: &str,
+    narinfo: Option<&str>,
+) -> Result<Option<ScopedCache>, ApiError> {
+    let cache = scoped_cache_on(state.read_pool(), name, slug, narinfo).await?;
+    let miss = match &cache {
+        None => true,
+        Some(c) => narinfo.is_some() && c.store_path.is_none(),
+    };
+    if miss && state.has_read_replica() {
+        return scoped_cache_on(&state.pool, name, slug, narinfo).await;
+    }
+    Ok(cache)
+}
+
+async fn scoped_cache_on(
+    pool: &sqlx::PgPool,
     name: &str,
     slug: &str,
     narinfo: Option<&str>,
@@ -441,7 +530,7 @@ async fn scoped_cache(
         slug,
         narinfo,
     )
-    .fetch_optional(&state.pool)
+    .fetch_optional(pool)
     .await?;
     Ok(cache)
 }
@@ -449,6 +538,20 @@ async fn scoped_cache(
 /// Admit a scoped Nix cache and resolve a published NAR's key in its bucket.
 async fn scoped_nar(
     state: &AppState,
+    name: &str,
+    slug: &str,
+    hash: &str,
+    compression: &str,
+) -> Result<(Option<ScopedCache>, Option<String>), ApiError> {
+    let (cache, key) = scoped_nar_on(state.read_pool(), name, slug, hash, compression).await?;
+    if (cache.is_none() || key.is_none()) && state.has_read_replica() {
+        return scoped_nar_on(&state.pool, name, slug, hash, compression).await;
+    }
+    Ok((cache, key))
+}
+
+async fn scoped_nar_on(
+    pool: &sqlx::PgPool,
     name: &str,
     slug: &str,
     hash: &str,
@@ -492,7 +595,7 @@ async fn scoped_nar(
         hash,
         compression,
     )
-    .fetch_optional(&state.pool)
+    .fetch_optional(pool)
     .await?
     .map(|row| {
         let cache = ScopedCache {

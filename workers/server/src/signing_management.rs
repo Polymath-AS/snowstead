@@ -259,30 +259,28 @@ async fn list_keys(
     Extension(context): Extension<ManagementContext>,
     Path(CachePath { cache }): Path<CachePath>,
 ) -> Result<Response, ApiError> {
-    let cache_id = cache_id(&state, &context, &cache).await?;
+    let org = context
+        .org
+        .as_deref()
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "Forbidden"))?;
     // One snapshot of the cache's key and its history, on the primary. A
     // listing takes no row lock, so it never waits for a key change.
     let mut tx = state
         .pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let current = sqlx::query_as!(
-        Current,
-        r#"
-            SELECT
-                signing_key_name,
-                signing_public_key
-            FROM caches
-            WHERE id = $1
-            "#,
-        cache_id
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no cache"))?;
+    let (cache_id, _signing_key_name, signing_public_key): (i32, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT id, signing_key_name, signing_public_key FROM caches WHERE org_id = $1 AND name = $2",
+        )
+        .bind(org)
+        .bind(&cache)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no cache"))?;
     let rows = history(&mut tx, cache_id).await?;
-    let shared = current.signing_public_key.is_none();
-    let public = match current.signing_public_key {
+    let shared = signing_public_key.is_none();
+    let public = match signing_public_key {
         Some(p) => Some(p),
         None => shared_public_key(&state.config)?,
     };

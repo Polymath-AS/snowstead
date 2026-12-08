@@ -1,7 +1,12 @@
 //! Generation-scoped compiler artifacts. Plain MVCC reads and single-statement
 //! lock-free upserts; HTTP bodies stream directly to immutable object keys
 //! without holding database connections or row locks.
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    cell::UnsafeCell,
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::mpsc;
 
 use axum::{
     body::Body,
@@ -16,35 +21,129 @@ use snowstead_cache_types::Compiler;
 use crate::{AppState, authz::Resource, cache, error::ApiError, protocol_policy::Admission};
 
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ACCESS_WRITES: usize = 32;
 
-static ACCESS_WRITES: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free coalescing flusher for Go/sccache `last_accessed_at` telemetry.
+/// Keeps best-effort LRU stamps to at most one database connection.
+pub(crate) struct ArtifactAccessMeter {
+    tx: mpsc::Sender<(Compiler, String)>,
+    rx: UnsafeCell<Option<mpsc::Receiver<(Compiler, String)>>>,
+    started: AtomicBool,
+}
 
-struct AccessGuard;
+// SAFETY: `rx` is only ever taken once by the single winner of
+// `started.compare_exchange(false, true, AcqRel, Acquire)`.
+unsafe impl Sync for ArtifactAccessMeter {}
 
-impl AccessGuard {
-    fn try_acquire() -> Option<Self> {
-        let mut current = ACCESS_WRITES.load(Ordering::Relaxed);
-        loop {
-            if current >= MAX_ACCESS_WRITES {
-                return None;
-            }
-            match ACCESS_WRITES.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(actual) => current = actual,
+impl Default for ArtifactAccessMeter {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(4096);
+        Self {
+            tx,
+            rx: UnsafeCell::new(Some(rx)),
+            started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ArtifactAccessMeter {
+    pub(crate) fn record(&self, state: &AppState, product: Compiler, id: String) {
+        let _ = self.tx.try_send((product, id));
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: We won the one-time `started` transition.
+            let rx = unsafe { (*self.rx.get()).take() };
+            if let Some(rx) = rx {
+                let owned = state.clone();
+                state.tasks.spawn(async move {
+                    drain_artifact_accesses(owned, rx).await;
+                });
             }
         }
     }
 }
 
-impl Drop for AccessGuard {
-    fn drop(&mut self) {
-        ACCESS_WRITES.fetch_sub(1, Ordering::Release);
+async fn flush_artifact_accesses(
+    pool: &sqlx::PgPool,
+    go_ids: Vec<String>,
+    sccache_ids: Vec<String>,
+) {
+    if !go_ids.is_empty()
+        && sqlx::query(
+            "UPDATE go_entries \
+             SET last_accessed_at = NOW() \
+             WHERE id = ANY($1::text[]) \
+                 AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')",
+        )
+        .bind(&go_ids)
+        .execute(pool)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Recording compiler access failed");
+    }
+    if !sccache_ids.is_empty()
+        && sqlx::query(
+            "UPDATE sccache_entries \
+             SET last_accessed_at = NOW() \
+             WHERE id = ANY($1::text[]) \
+                 AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')",
+        )
+        .bind(&sccache_ids)
+        .execute(pool)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Recording compiler access failed");
+    }
+}
+
+async fn drain_artifact_accesses(state: AppState, mut rx: mpsc::Receiver<(Compiler, String)>) {
+    let stop = state.shutdown_token();
+    loop {
+        let first = tokio::select! {
+            biased;
+            item = rx.recv() => match item {
+                Some(pair) => pair,
+                None => break,
+            },
+            _ = stop.cancelled() => {
+                if let Ok(pair) = rx.try_recv() {
+                    let mut go = BTreeSet::new();
+                    let mut sccache = BTreeSet::new();
+                    for (product, id) in std::iter::once(pair).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                        match product {
+                            Compiler::Go => { go.insert(id); }
+                            Compiler::Sccache => { sccache.insert(id); }
+                        }
+                    }
+                    flush_artifact_accesses(&state.pool, go.into_iter().collect(), sccache.into_iter().collect()).await;
+                }
+                break;
+            }
+        };
+        let mut go = BTreeSet::new();
+        let mut sccache = BTreeSet::new();
+        for (product, id) in
+            std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()))
+        {
+            match product {
+                Compiler::Go => {
+                    go.insert(id);
+                }
+                Compiler::Sccache => {
+                    sccache.insert(id);
+                }
+            }
+        }
+        flush_artifact_accesses(
+            &state.pool,
+            go.into_iter().collect(),
+            sccache.into_iter().collect(),
+        )
+        .await;
     }
 }
 
@@ -326,33 +425,10 @@ async fn lookup(
     Ok(row.map(|row| row.into_parts(action.to_owned())))
 }
 
-/// Best-effort asynchronous LRU timestamp update, bounded by an atomic cap
-/// and using a plain lock-free UPDATE (no row locks, never blocks responses).
+/// Best-effort asynchronous LRU timestamp update, coalesced onto one
+/// background flusher so compiler read bursts never starve the database pool.
 fn record_access(state: &AppState, product: Compiler, id: String) {
-    let Some(guard) = AccessGuard::try_acquire() else {
-        return;
-    };
-    let owned = state.clone();
-    state.tasks.spawn(async move {
-        let _guard = guard;
-        let sql = match product {
-            Compiler::Go => {
-                "UPDATE go_entries \
-                 SET last_accessed_at = NOW() \
-                 WHERE id = $1 \
-                     AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')"
-            }
-            Compiler::Sccache => {
-                "UPDATE sccache_entries \
-                 SET last_accessed_at = NOW() \
-                 WHERE id = $1 \
-                     AND (last_accessed_at IS NULL OR last_accessed_at < NOW() - INTERVAL '5 minutes')"
-            }
-        };
-        if sqlx::query(sql).bind(&id).execute(&owned.pool).await.is_err() {
-            tracing::warn!("Recording compiler access failed");
-        }
-    });
+    state.artifact_accesses.record(state, product, id);
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]

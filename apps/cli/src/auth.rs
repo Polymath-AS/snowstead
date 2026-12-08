@@ -12,7 +12,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 #[derive(Args)]
 pub struct Login {
-    /// Web origin for browser login, or cache base URL with --token-stdin.
+    /// Service API origin for browser login, or cache base URL with --token-stdin.
     #[arg(long, required_if_eq("token_stdin", "true"))]
     url: Option<String>,
     /// Override the organization slug used as the local profile name.
@@ -107,7 +107,12 @@ pub async fn login(options: &Login) -> Result<()> {
         println!("Configured local profile '{name}'. Remote credentials have not been verified.");
         return Ok(());
     }
-    let origin = config::validate_url(options.url.as_deref().unwrap_or("https://snowstead.com"))?;
+    let origin = config::validate_url(
+        options
+            .url
+            .as_deref()
+            .unwrap_or("https://api.snowstead.com"),
+    )?;
     let loopback = origin.host_str().is_some_and(|host| {
         host == "localhost"
             || host
@@ -221,6 +226,36 @@ fn printable(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).collect()
 }
 
+fn valid_verification_uri(origin: &str, uri: &str) -> bool {
+    if uri == format!("{origin}/auth/device") {
+        return true;
+    }
+    let (Ok(api), Ok(web)) = (config::validate_url(origin), config::validate_url(uri)) else {
+        return false;
+    };
+    if web.path() != "/auth/device" || web.query().is_some() || web.fragment().is_some() {
+        return false;
+    }
+    let (Some(api_host), Some(web_host)) = (api.host_str(), web.host_str()) else {
+        return false;
+    };
+    if web.scheme() == "https" && api.scheme() == "https" {
+        if let Some(domain) = api_host.strip_prefix("api.") {
+            return web_host == domain;
+        }
+        if let Some(rest) = api_host.strip_prefix("api-") {
+            return web_host == rest;
+        }
+    }
+    let is_loopback = |h: &str| {
+        h == "localhost"
+            || h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    is_loopback(api_host) && is_loopback(web_host)
+}
+
 async fn device_login(client: &reqwest::Client, origin: &str, options: &Login) -> Result<()> {
     let requested = Instant::now();
     let response = client
@@ -252,7 +287,7 @@ async fn device_login(client: &reqwest::Client, origin: &str, options: &Login) -
             .all(|(i, c)| i == 4 || c.is_ascii_alphanumeric())
         || !code.iter().any(u8::is_ascii_alphabetic)
         || !code.iter().any(u8::is_ascii_digit)
-        || started.verification_uri != format!("{origin}/auth/device")
+        || !valid_verification_uri(origin, &started.verification_uri)
         || started.expires_in == 0
         || started.interval == 0
     {

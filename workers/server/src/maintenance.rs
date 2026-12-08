@@ -4,6 +4,7 @@
 //! never holds a transaction. Uploads that predate staging are not handled
 //! here: the deploy check refuses to start while any remain.
 use std::{
+    collections::HashSet,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -588,76 +589,99 @@ async fn orphan_page(
             BATCH as usize,
         )
         .await?;
-    let mut count = 0;
-    for key in &keys {
-        let Some(owner) = key.strip_prefix(prefix).and_then(|s| s.split('/').next()) else {
-            continue;
-        };
+    let candidates: Vec<(&str, &str)> = keys
+        .iter()
+        .filter_map(|key| {
+            let owner = key.strip_prefix(prefix)?.split('/').next()?;
+            Some((key.as_str(), owner))
+        })
+        .collect();
+    let count = if candidates.is_empty() {
+        0
+    } else {
         let mut tx = begin(&state.pool).await?;
         // These owner IDs are never reused. An absent session/reservation can
         // never adopt this key later, even if a provider write completes late.
-        let live = match product {
+        let orphans: Vec<&str> = match product {
             Some(Compiler::Go) => {
-                sqlx::query_scalar!(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1
-                        FROM go_entries
-                        WHERE id = $1
-                    ) AS "live!"
-                    "#,
-                    owner
+                let owners: Vec<&str> = candidates.iter().map(|&(_, owner)| owner).collect();
+                let live: HashSet<String> = sqlx::query_scalar(
+                    "SELECT id FROM go_entries WHERE id = ANY($1::text[])",
                 )
-                .fetch_one(&mut *tx)
+                .bind(&owners)
+                .fetch_all(&mut *tx)
                 .await?
+                .into_iter()
+                .collect();
+                candidates
+                    .iter()
+                    .filter(|(_, owner)| !live.contains(*owner))
+                    .map(|&(key, _)| key)
+                    .collect()
             }
             Some(Compiler::Sccache) => {
-                sqlx::query_scalar!(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1
-                        FROM sccache_entries
-                        WHERE id = $1
-                    ) AS "live!"
-                    "#,
-                    owner
+                let owners: Vec<&str> = candidates.iter().map(|&(_, owner)| owner).collect();
+                let live: HashSet<String> = sqlx::query_scalar(
+                    "SELECT id FROM sccache_entries WHERE id = ANY($1::text[])",
                 )
-                .fetch_one(&mut *tx)
+                .bind(&owners)
+                .fetch_all(&mut *tx)
                 .await?
+                .into_iter()
+                .collect();
+                candidates
+                    .iter()
+                    .filter(|(_, owner)| !live.contains(*owner))
+                    .map(|&(key, _)| key)
+                    .collect()
             }
             None => {
-                sqlx::query_scalar!(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1
-                        FROM upload_sessions
-                        WHERE id = $1
-                    ) OR EXISTS(
-                        SELECT 1
-                        FROM nar_installations
-                        WHERE source_key = $2
-                    ) AS "live!"
-                    "#,
-                    owner,
-                    key
+                let candidate_keys: Vec<&str> =
+                    candidates.iter().map(|&(key, _)| key).collect();
+                let candidate_owners: Vec<&str> =
+                    candidates.iter().map(|&(_, owner)| owner).collect();
+                let live: HashSet<String> = sqlx::query_scalar(
+                    "WITH live_owners AS ( \
+                        SELECT id FROM upload_sessions WHERE id = ANY($2::text[]) \
+                    ), live_keys AS ( \
+                        SELECT source_key FROM nar_installations WHERE source_key = ANY($1::text[]) \
+                    ) \
+                    SELECT c.key \
+                    FROM unnest($1::text[], $2::text[]) AS c(key, owner) \
+                    WHERE EXISTS (SELECT 1 FROM live_owners WHERE id = c.owner) \
+                       OR EXISTS (SELECT 1 FROM live_keys WHERE source_key = c.key)",
                 )
-                .fetch_one(&mut *tx)
+                .bind(&candidate_keys)
+                .bind(&candidate_owners)
+                .fetch_all(&mut *tx)
                 .await?
+                .into_iter()
+                .collect();
+                candidates
+                    .iter()
+                    .filter(|(key, _)| !live.contains(*key))
+                    .map(|&(key, _)| key)
+                    .collect()
             }
         };
         // Reservation IDs are never reused. While a reservation exists, keep
         // *all* attempts, even a transfer not yet adopted by SQL.
-        if !live {
-            count += sqlx::query(
-                "INSERT INTO object_cleanup(is_private,key) VALUES(TRUE,$1) ON CONFLICT DO NOTHING",
+        let count = if orphans.is_empty() {
+            0
+        } else {
+            sqlx::query(
+                "INSERT INTO object_cleanup(is_private,key) \
+                 SELECT TRUE, k FROM unnest($1::text[]) AS k \
+                 ON CONFLICT DO NOTHING",
             )
-            .bind(key)
+            .bind(&orphans)
             .execute(&mut *tx)
             .await?
-            .rows_affected();
-        }
+            .rows_affected()
+        };
         tx.commit().await?;
-    }
+        count
+    };
     if keys.len() == BATCH as usize {
         sqlx::query!(
             r#"
@@ -1143,25 +1167,43 @@ async fn orphan_nars(state: &AppState, private: bool, prefix: &str) -> anyhow::R
             BATCH as usize,
         )
         .await?;
-    let mut count = 0;
-    for key in &keys {
+    let count = if keys.is_empty() {
+        0
+    } else {
         let mut tx = begin(&state.pool).await?;
-        let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM nar_installations WHERE key=$1) \
-             OR EXISTS(SELECT 1 FROM blob_objects WHERE r2_key=$1 OR public_key=$1 OR private_key=$1)",
-        ).bind(key).fetch_one(&mut *tx).await?;
-        if !live {
+        let live: HashSet<String> = sqlx::query_scalar(
+            "SELECT key FROM nar_installations WHERE key = ANY($1::text[]) \
+             UNION \
+             SELECT r2_key FROM blob_objects WHERE r2_key = ANY($1::text[]) \
+             UNION \
+             SELECT public_key FROM blob_objects WHERE public_key = ANY($1::text[]) \
+             UNION \
+             SELECT private_key FROM blob_objects WHERE private_key = ANY($1::text[])",
+        )
+        .bind(&keys)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        let orphans: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| !live.contains(*key))
+            .collect();
+        if !orphans.is_empty() {
             sqlx::query(
-                "INSERT INTO object_cleanup(is_private,key) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                "INSERT INTO object_cleanup(is_private,key) \
+                 SELECT $1, k FROM unnest($2::text[]) AS k \
+                 ON CONFLICT DO NOTHING",
             )
             .bind(private)
-            .bind(key)
+            .bind(&orphans)
             .execute(&mut *tx)
             .await?;
-            count += 1;
         }
         tx.commit().await?;
-    }
+        orphans.len() as u64
+    };
     if keys.len() == BATCH as usize {
         sqlx::query("INSERT INTO gc_marks(target_type,target_id,reason) VALUES('server-gc-cursor',$1,$2) \
             ON CONFLICT(target_type,target_id) DO UPDATE SET reason=EXCLUDED.reason,marked_at=NOW()")
